@@ -23,8 +23,8 @@ Built to sit on top of [`qa-skills`](https://github.com/Igorsolop0/qa-claude-ski
 | Tool | Purpose |
 |---|---|
 | `project_doctor` | Read-only check that the project provides what a run needs (see below). Returns `ok`, `missing_required`, `missing_recommended`, the `instruction_file` it found, and a `fix` for each check |
-| `coordinator_status` | Safely probes local CLI binaries, auth status, Ollama model availability, and env vars (never prints secrets) |
-| `route_qa_task` | Recommends a ready author, family-independent reviewers, and a bias reader from currently ready profiles |
+| `coordinator_status` | Safely probes local CLI binaries, auth status, Ollama model availability, and env vars (never prints secrets). Reports each profile's model family (`null` when unknown), an `auth_note` when a login probe timed out, and the call counters against `max_calls_per_run` and `max_calls_per_process` |
+| `route_qa_task` | Recommends a ready author, family-independent reviewers, and a bias reader from currently ready profiles. Lists ready profiles of unknown family under `skipped`, and explains a bias reader that shares a reviewer's family, or a missing one, in `bias_reader_note` |
 | `ask_model` | Report-only call to any configured profile (`gpt`, `gemini`, `deepseek`, `glm`, `claude`, `opencode`, `ollama`, etc.) |
 | `ask_gpt` | Backwards-compatible alias for `ask_model(profile: "gpt")` |
 | `ask_gemini` | Backwards-compatible alias for `ask_model(profile: "gemini")` |
@@ -33,7 +33,7 @@ Built to sit on top of [`qa-skills`](https://github.com/Igorsolop0/qa-claude-ski
 
 ### Project root
 
-The server's project root is `QA_COORDINATOR_PROJECT_DIR` when it is set, otherwise the directory the MCP server process started in. It never comes from a tool argument. A `cwd` passed to `ask_*` must resolve inside the project root or the run directory, otherwise the call fails before any model is called. Start Claude Code with the variable set when the tests live in another repository:
+The server's project root is `QA_COORDINATOR_PROJECT_DIR` when it is set, otherwise the directory the MCP server process started in. It never comes from a tool argument. A `cwd` passed to `ask_*` must resolve inside the project root or the run directory, otherwise the call fails before any model is called; without one, a CLI runs in the project root. Start Claude Code with the variable set when the tests live in another repository:
 
 ```bash
 QA_COORDINATOR_PROJECT_DIR=/path/to/project claude
@@ -75,10 +75,12 @@ Without an instruction file, the quickest fix is the `qa-skills:pw-project-boots
 }
 ```
 
-- `allowed_families`: the model families that may receive project code (`openai`, `anthropic`, `google`, `deepseek`, `zhipu`, `xai`, `local`, ...). Other profiles are reported not ready and refused.
+- `allowed_families`: the model families that may receive project code (`openai`, `anthropic`, `google`, `deepseek`, `zhipu`, `xai`, `meta`, `alibaba`, `mistral`, `local`, ...). Other profiles are reported not ready and refused, and so is a profile whose family is unknown. A gateway (`agy`, `opencode`, OpenRouter) takes the family of the model it runs, and its operator (`google` for `agy`, `openrouter` for OpenRouter) must be listed too. `local` covers only a model served on this machine (`localhost`, `127.0.0.1`, `::1`).
 - `sensitive_terms`: product words that make work sensitive, on top of the built-in generic money, auth and privacy words. Sensitive work gets two reviewers.
 - `test_dir`: the test project's folder, relative to the project root, when it is a subfolder.
-- `profiles`: enable or disable profiles and pick model IDs. The file cannot set commands, args, auth probes, base URLs, or key env names.
+- `profiles`: enable or disable profiles and pick model IDs. A model ID changes the family only on a gateway. The file cannot set commands, args, auth probes, base URLs, or key env names.
+
+The file must sit inside the project root: a symlink to a file outside is refused, and every tool reports that error until it is fixed.
 
 ### Example instruction-file headings
 

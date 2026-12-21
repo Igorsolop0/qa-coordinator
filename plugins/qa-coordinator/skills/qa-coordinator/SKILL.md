@@ -126,8 +126,9 @@ When `ok` is false:
      `allowed_families` to `qa-coordinator.project.json` in the project root. Show the families of
      the profiles that `coordinator_status` lists, so the user picks from real ones.
    - `ready-profile`: no allowed profile is signed in or has a key. The user signs in to a CLI,
-     adds an API key (see the plugin's SETUP.md), or widens `allowed_families`. The server probes
-     CLI logins on every call, so a new login counts at once. It reads keys from the environment it
+     adds an API key (see the plugin's SETUP.md), or widens `allowed_families`. Only
+     `coordinator_status` probes CLI logins every time; the other tools may reuse a result for up
+     to 30 seconds, so call `coordinator_status` after a new login. It reads keys from the environment it
      started with, so a new key counts only after the user starts Claude Code again with the key
      in its environment.
 
@@ -182,7 +183,8 @@ carry on. They do not stop the run, but some of them change what later steps do:
 - **Reads:** `common.md` and `${CLAUDE_SKILL_DIR}/references/routing.md`.
 - **Leaves:** `status.json`, one `route-<lane>.json` per lane, and the rows of the Lanes and Models
   used tables in `STATE.md`.
-- **Stops the run:** no ready reviewer (`recommended.reviewer` is null). For sensitive work,
+- **Stops the run:** no ready reviewer (`recommended.reviewer` is null), except in the `bias-audit`
+  lane, which has no review step and always returns a null reviewer. For sensitive work,
   `dual_review_possible: false` holds that lane until the user decides (step 5). A null
   `recommended.author` does not stop the run: the writer runs in your own session, so your own
   profile need not be ready or allowed on the server.
@@ -207,7 +209,9 @@ Call `route_qa_task` for each lane with:
 
 The result has `recommended.author`, `recommended.reviewer`, `reviewers` (two when `sensitive` is
 true), `recommended.bias_reader`, `dual_review_possible`, `reason` and `skill`. The `skill` field
-names the skill without its plugin prefix; invoke it as `qa-skills:<name>`. The user's explicit
+names the skill without its plugin prefix; invoke it as `qa-skills:<name>`. `skipped` lists ready
+profiles that routing left out because their model family is unknown, each with the fix; show it
+to the user when it holds a profile they expected to see. The user's explicit
 choice of model wins over the recommendation, within `allowed_families`.
 
 Write the planned profile, family, backend and model of each role into `STATE.md`. After each
@@ -332,7 +336,8 @@ Reviewers are wrong too, and a repair built on a wrong claim costs a round.
 - **Leaves:** `bias-<lane>.md`, ending with `BIAS-READY <lane> <clean|gaps-found>`, and its prompt
   as `bias-<lane>.prompt.md`.
 - **Stops:** nothing. When no bias reader is ready, write `Bias reader skipped: <reason>` in
-  `STATE.md` and go on.
+  `STATE.md` and go on. When the route has a `bias_reader_note` (the reader shares a reviewer's
+  family, or none is left), copy it into `STATE.md` and the report.
 
 The reader looks for missing cases, weak or tautological assertions, tests that mirror the
 implementation, and assumptions stated as facts. The prompt rules of step 5 apply here too:

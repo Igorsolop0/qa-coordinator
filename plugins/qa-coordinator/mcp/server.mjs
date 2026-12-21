@@ -152,7 +152,7 @@ const tools = [
   },
   {
     name: "coordinator_status",
-    description: "Inspect configured model profiles and backends (CLI binaries, auth readiness, API key env presence). Never prints secret values.",
+    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, API key env presence, the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process). Never prints secret values.",
     inputSchema: {
       type: "object",
       properties: {
@@ -162,7 +162,7 @@ const tools = [
   },
   {
     name: "route_qa_task",
-    description: "Recommend ready author, independent reviewer, and bias reader profiles. Sensitive tasks return two reviewers from distinct model families.",
+    description: "Recommend ready author, independent reviewer, and bias reader profiles. Reviewers and the bias reader come from known families other than the author's; sensitive tasks return two reviewers from distinct families. The bias-audit lane has no reviewers. The bias reader is never a reviewer; bias_reader_note says when it shares a reviewer's family or why none is left. Ready profiles of unknown family are listed under skipped with the fix.",
     inputSchema: {
       type: "object",
       properties: {
@@ -185,23 +185,23 @@ const tools = [
         },
         author_profile: {
           type: "string",
-          description: "Profile that authored the work (excluded from independent review and bias recommendations).",
+          description: "Profile that authored the work; its model family is excluded from review and bias recommendations.",
         },
       },
     },
   },
   {
     name: "ask_model",
-    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain.",
+    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back.",
     inputSchema: {
       type: "object",
       properties: {
         profile: { type: "string", description: "Profile name from models.json or built-in defaults (e.g. gpt, gemini, deepseek, glm, claude, ollama)." },
         prompt: { type: "string", description: "Prompt text to send." },
         system: { type: "string", description: "Optional system prompt." },
-        model: { type: "string", description: "Optional model ID override, applied only when compatible with the backend family." },
+        model: { type: "string", description: "Optional model ID override. A gateway backend runs it and takes its family; a fixed-family backend ignores a model of another family." },
         timeout_ms: { type: "number", description: "Optional timeout in milliseconds." },
-        cwd: { type: "string", description: "Optional working directory for CLI transports." },
+        cwd: { type: "string", description: "Optional working directory for CLI transports; defaults to the project root." },
         images: { type: "array", items: { type: "string" }, description: "Optional png/jpg/webp paths inside the project or run directory." },
         output_path: { type: "string", description: "Optional file path inside QA_COORDINATOR_RUN_DIR (default ~/.qa-coordinator-runs)." },
         run_id: { type: "string", description: "Optional run id for call-budget scoping." },
