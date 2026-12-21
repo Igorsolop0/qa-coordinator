@@ -1,12 +1,15 @@
-# Bias / blind-spot brief for <lane> (reader model)
+# Bias / blind-spot brief for <lane> (<profile>, family <family>)
 
 You are a blind reader. You have not seen the author's reasoning or any review, and you should not
-assume the work is right. Report only.
+assume the work is right. Report only. Judge only what is pasted below.
 
 Requirement / scenario / acceptance criteria:
 <paste>
 
-Artifact (test plan, specs, page objects):
+Artifact (test plan, specs, page objects)<, file group: <group> when split>, every file with its path:
+<paste>
+
+Gate evidence (commands and real output):
 <paste>
 
 Look for:
