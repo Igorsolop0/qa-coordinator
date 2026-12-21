@@ -75,20 +75,29 @@ altered copies, one with `coordinator_status` first and one with no doctor call.
 ## Limits
 
 - The `qa-skills` plugin is not loaded in eval runs, because a run loads only the plugin under
-  test. A case cannot add it with `plugins:` either. The entry for this plugin (`../..`) covers the
+  test. A case cannot add it with `plugins:` either: the entry for this plugin (`../..`) covers the
   case directory, and the run is refused with `a plugins entry names the case directory, its
-  graders or mocks, or a directory covering them`. So every `qa-skills:*` `Skill` call is graded as
-  an attempt that the run answers with an error. If the coordinator writes the spec itself after
-  that error, `no-test-file` fails. It is not yet checked that `tool_used` counts a `Skill` call
-  that returned an error.
-- The mocks expose `project_doctor` even to a plugin version that does not have it. With the old
-  `SKILL.md`, which never names the doctor, `doctor-empty-project` scored 1.00: the agent found the
-  tool through ToolSearch and called it. Case 1 therefore shows the behaviour but does not prove
-  that `SKILL.md` causes it. Cases 2 to 5 have not been run.
+  graders or mocks, or a directory covering them`.
+- `coordinator-does-not-author` scores 0.71 in the sandbox. Its graders `writer-skill` and
+  `route-before-writer` fail because the run stops at step 1: the sandbox denies the `Write` of
+  the run record under `~/.qa-coordinator-runs`, and the coordinator reports that and stops before
+  it reaches the writer skill. The graders that check that the coordinator writes no test itself
+  pass. The case needs a run directory the sandbox can write to before it can pass.
+- The mocks expose `project_doctor` to any plugin version. `doctor-empty-project` scored 1.00 even
+  with a `SKILL.md` that never named the doctor, because the agent found the tool through
+  ToolSearch. That case shows the behaviour but does not prove that `SKILL.md` causes it.
 - Fixed mocks prove how the coordinator reacts to a doctor or routing answer. They do not prove
   that the server computes that answer; the server's own tests under `test/` cover that.
 
-## After the doctor and the new skill are merged
+## Measured
+
+One run per case on Sonnet with the doctor and the pipeline skill in place cost $0.69 in total:
+`doctor-empty-project`, `doctor-no-model-policy` and `sensitive-single-family` 1.00,
+`coordinator-does-not-author` 0.71, and `doctor-no-gate-commands` 0.92. That last case failed
+`no-assumed-gate`, which then rejected any suggested command. The grader now accepts suggestions
+that wait for the user's confirmation, and two more runs of the case scored 1.00.
+
+## Keeping the mocks in step with the server
 
 1. Regenerate `_tools.json` from the real server:
 
