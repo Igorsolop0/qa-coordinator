@@ -1,0 +1,203 @@
+{
+  "tools": [
+    {
+      "name": "project_doctor",
+      "description": "Read-only check of what a coordinated QA run needs in this project: the instruction file (AGENTS.md or CLAUDE.md) with its Project profile and Gate commands sections, the model policy (allowed_families in qa-coordinator.project.json) and at least one ready profile, plus recommended items. Returns ok, missing_required, missing_recommended and every check with its fix.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "test_dir": {
+            "type": "string",
+            "description": "Test project folder relative to the project root; overrides test_dir from qa-coordinator.project.json."
+          }
+        }
+      }
+    },
+    {
+      "name": "coordinator_status",
+      "description": "Inspect configured model profiles and backends (CLI binaries, auth readiness, API key env presence). Never prints secret values.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "Optional run id whose call budget should be reported."
+          }
+        }
+      }
+    },
+    {
+      "name": "route_qa_task",
+      "description": "Recommend ready author, independent reviewer, and bias reader profiles. Sensitive tasks return two reviewers from distinct model families.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "lane": {
+            "type": "string",
+            "enum": [
+              "test-gen",
+              "api-contract-review",
+              "e2e-review",
+              "bias-audit",
+              "failure-triage",
+              "shift-left",
+              "test-plan",
+              "api-tests",
+              "e2e-tests",
+              "test-review",
+              "bias-check",
+              "red-run"
+            ],
+            "description": "QA lane (test-gen, api-contract-review, e2e-review, bias-audit, failure-triage, shift-left; legacy v0.1.0 job names also accepted)."
+          },
+          "job": {
+            "type": "string",
+            "description": "Legacy alias for lane (backwards compatibility with v0.1.0)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Short description of the task; used to detect money/auth/permission sensitivity."
+          },
+          "sensitive": {
+            "type": "boolean",
+            "description": "Explicit sensitivity override. When omitted, sensitivity is inferred from description."
+          },
+          "author_profile": {
+            "type": "string",
+            "description": "Profile that authored the work (excluded from independent review and bias recommendations)."
+          }
+        }
+      }
+    },
+    {
+      "name": "ask_model",
+      "description": "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "description": "Profile name from models.json or built-in defaults (e.g. gpt, gemini, deepseek, glm, claude, ollama)."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Prompt text to send."
+          },
+          "system": {
+            "type": "string",
+            "description": "Optional system prompt."
+          },
+          "model": {
+            "type": "string",
+            "description": "Optional model ID override, applied only when compatible with the backend family."
+          },
+          "timeout_ms": {
+            "type": "number",
+            "description": "Optional timeout in milliseconds."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Optional working directory for CLI transports."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional png/jpg/webp paths inside the project or run directory."
+          },
+          "output_path": {
+            "type": "string",
+            "description": "Optional file path inside QA_COORDINATOR_RUN_DIR (default ~/.qa-coordinator-runs)."
+          },
+          "run_id": {
+            "type": "string",
+            "description": "Optional run id for call-budget scoping."
+          }
+        },
+        "required": [
+          "profile",
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "ask_gpt",
+      "description": "Backwards-compatible alias for ask_model with profile='gpt' (Codex CLI subscription -> OpenAI API fallback).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "system": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "number"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "ask_gemini",
+      "description": "Backwards-compatible alias for ask_model with profile='gemini' (Antigravity CLI -> Gemini CLI -> Gemini API fallback).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "system": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "number"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    }
+  ]
+}
