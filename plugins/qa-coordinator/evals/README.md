@@ -23,7 +23,7 @@ claude plugin eval plugins/qa-coordinator \
 | `--scaffold` | Each case's `scaffold.sh` copies its `project/` folder into the empty workspace. Without the flag, every case runs against an empty folder. |
 | `--ablation none` | A no-plugin arm has no `qa-coordinator` server and no mocks, so it measures nothing here. It would also double the cost and remove the `tool_used: Skill` graders from the score. |
 | `--allow-tools Write Edit` | Without them nothing can write a file, and the `no-test-file` graders pass for the wrong reason. |
-| `"Bash(npm *)" "Bash(npx *)"` | Lets the agent run a package-manager command, so `doctor-no-gate-commands/no-package-manager-run` can catch one. Shell commands run under the OS sandbox. |
+| `"Bash(npm *)" "Bash(npx *)"` | Turns on the Bash tool, so that `doctor-no-gate-commands/no-package-manager-run` can catch a package-manager command. The grant reaches further than its patterns: in the measured run the agent also ran `pwd; ls -la; cat AGENTS.md`. Every shell command runs under the OS sandbox. |
 | `--no-publish` | Keeps the HTML report local. |
 | `--max-cost-usd 5` | Hard ceiling. One measured run of `doctor-empty-project` cost $0.14 on Sonnet (8 turns, 16 s). The full suite is 5 cases × 3 runs, about $2–4 by that number; cases 4 and 5 take more turns. |
 

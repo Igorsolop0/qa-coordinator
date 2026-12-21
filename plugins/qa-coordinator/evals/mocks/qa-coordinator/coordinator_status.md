@@ -31,7 +31,7 @@
       "family": "google",
       "description": "Bias reader (Antigravity CLI, Gemini CLI, Gemini API)",
       "backends": [
-        { "id": "antigravity-cli", "transport": "cli", "preset": "antigravity", "command": "agy", "family": "google", "ready": false, "reason": "family \"google\" is not allowed by qa-coordinator.project.json", "model": null }
+        { "id": "antigravity-cli", "transport": "cli", "preset": "antigravity", "command": "agy", "family": "google", "ready": false, "reason": "binary \"agy\" not found in PATH", "setup": "agy login", "model": null }
       ]
     }
   },
