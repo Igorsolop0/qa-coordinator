@@ -1,8 +1,8 @@
 // QA Gate Ledger: path-confined qa-ledger.json + trace.jsonl under .qa-runs/<run-id>/.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import {
   confinePath,
   loadConfig,
@@ -35,8 +35,30 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function git(args, cwd) {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+function findGit(env = process.env) {
+  const candidates = [];
+  for (const dir of String(env.PATH || "").split(delimiter).filter(Boolean)) {
+    candidates.push(join(dir, process.platform === "win32" ? "git.exe" : "git"));
+  }
+  candidates.push("/usr/bin/git", "/bin/git");
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {}
+  }
+  return "git";
+}
+
+function gitEnv(env = process.env) {
+  const path = String(env.PATH || "");
+  const extras = ["/usr/bin", "/bin"].filter((dir) => !path.split(delimiter).includes(dir));
+  return { ...env, PATH: [path, ...extras].filter(Boolean).join(delimiter) };
+}
+
+function git(args, cwd, env = process.env) {
+  const childEnv = gitEnv(env);
+  const result = spawnSync(findGit(childEnv), args, { cwd, encoding: "utf8", env: childEnv });
   return {
     ok: result.status === 0,
     stdout: (result.stdout || "").trim(),
@@ -45,8 +67,8 @@ function git(args, cwd) {
   };
 }
 
-function currentHead(cwd) {
-  const head = git(["rev-parse", "HEAD"], cwd);
+function currentHead(cwd, env = process.env) {
+  const head = git(["rev-parse", "HEAD"], cwd, env);
   return head.ok ? head.stdout : null;
 }
 
@@ -120,7 +142,7 @@ export async function qaGateStart(args = {}, options = {}) {
   const project = projectDirectory(env);
   await runLedgerDir(runId, env);
   mkdirSync(join(project, ".qa-runs", runId), { recursive: true });
-  const head = currentHead(project);
+  const head = currentHead(project, env);
   const ledger = {
     run_id: runId,
     ticket: typeof args.ticket === "string" ? args.ticket : "",
@@ -148,7 +170,7 @@ export async function qaRecordEvidence(args = {}, options = {}) {
   const evidence = {
     ts: nowIso(),
     status: args.status || "recorded",
-    commit_sha: args.commit_sha || currentHead(projectDirectory(env)),
+    commit_sha: args.commit_sha || currentHead(projectDirectory(env), env),
     command: args.command || null,
     exit_code: args.exit_code ?? null,
     artifacts: Array.isArray(args.artifacts) ? args.artifacts : [],
@@ -199,7 +221,7 @@ function verifyGreen(ledger, record, env) {
     return { ok: false, reason: "verify_green needs a passing run" };
   }
   const project = projectDirectory(env);
-  const head = currentHead(project);
+  const head = currentHead(project, env);
   if (head && evidence.commit_sha && evidence.commit_sha !== head) {
     return { ok: false, reason: `verify_green commit ${evidence.commit_sha} does not match current HEAD ${head}` };
   }
@@ -211,7 +233,7 @@ function verifyGreen(ledger, record, env) {
       if (!existsSync(confined)) {
         return { ok: false, reason: `frozen test file was removed: ${file}` };
       }
-      const before = git(["show", `${baseline}:${file}`], project);
+      const before = git(["show", `${baseline}:${file}`], project, env);
       if (!before.ok) continue;
       const after = readFileSync(confined, "utf8");
       if (assertionCount(after) < assertionCount(before.stdout)) {
@@ -305,7 +327,7 @@ export async function qaCrossReview(args = {}, options = {}) {
   record.evidence.push({
     ts: review.ts,
     status: findings.some((f) => f.status !== "fixed") ? "fail" : "pass",
-    commit_sha: currentHead(projectDirectory(env)),
+    commit_sha: currentHead(projectDirectory(env), env),
     command: `ask_model ${profile}`,
     exit_code: 0,
     artifacts: [],

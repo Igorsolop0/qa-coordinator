@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,9 +12,20 @@ const here = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(here, "../scripts/qa-gate.mjs");
 const nodeDir = dirname(process.execPath);
 
+function gitBinary() {
+  for (const candidate of ["/usr/bin/git", "/bin/git"]) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {}
+  }
+  return "git";
+}
+
 function git(cwd, args) {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
+  const env = { ...process.env, PATH: `${process.env.PATH || ""}${delimiter}/usr/bin${delimiter}/bin` };
+  const result = spawnSync(gitBinary(), args, { cwd, encoding: "utf8", env });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
   return (result.stdout || "").trim();
 }
 
@@ -49,7 +60,7 @@ process.stdin.on("end", () => process.stdout.write(JSON.stringify({ result: "REV
   git(project, ["commit", "-m", "baseline"]);
   const sha = git(project, ["rev-parse", "HEAD"]);
   const env = {
-    PATH: `${bin}${delimiter}${nodeDir}:/usr/bin:/bin`,
+    PATH: `${bin}${delimiter}${nodeDir}${delimiter}/usr/bin${delimiter}/bin`,
     HOME: home,
     QA_COORDINATOR_CONFIG: join(root, "models.json"),
     QA_COORDINATOR_PROJECT_DIR: project,
