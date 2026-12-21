@@ -485,6 +485,31 @@ test("allowlist compares the family routing reports and skips disallowed fallbac
   }
 });
 
+test("a profile without a family is blocked by the allowlist with a fix that names it", async () => {
+  const box = sandbox();
+  try {
+    writeFileSync(box.configPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        custom: { backends: [{ id: "custom-cli", transport: "cli", command: box.cli, args: ["custom"], promptMode: "stdin" }] },
+      },
+    }));
+    box.write("qa-coordinator.project.json", { allowed_families: ["openai"] });
+
+    const st = await status({ env: box.env });
+    assert.equal(st.profiles.custom.ready, false);
+    assert.equal(st.profiles.custom.reason, 'profile "custom" has no model family, so qa-coordinator.project.json cannot allow it');
+    await assert.rejects(() => askProfile("custom", "review", { env: box.env }), /has no model family/);
+    assert.equal(existsSync(join(box.home, "called-custom")), false);
+
+    const ready = byId(await runDoctor({ env: box.env }))["ready-profile"];
+    assert.equal(ready.status, "missing");
+    assert.match(ready.fix, /set "family" on profile "custom" in models\.json/);
+  } finally {
+    box.cleanup();
+  }
+});
+
 test("route_qa_task adds project sensitive_terms as whole words and respects the allowlist", async () => {
   const box = sandbox();
   try {

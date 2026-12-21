@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // qa-coordinator MCP server v0.2.0 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
-// Tools: project_doctor, coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini.
+// Tools: coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini.
 // All ask_* calls are report-only: reviewers return findings and never edit project files.
 
 import { createInterface } from "node:readline";

@@ -258,6 +258,9 @@ export async function runDoctor(options = {}) {
     .filter((backend) => backend.family_allowed === false && backend.ready_if_allowed)
     .map((backend) => backend.family))
     .filter(Boolean))];
+  const familyless = profiles
+    .filter(([, profile]) => profile.backends.some((backend) => backend.family_allowed === false && backend.ready_if_allowed && !backend.family))
+    .map(([name]) => name);
   const suggestedFamilies = [...new Set([...readyFamilies, ...blockedFamilies])].sort();
 
   const checks = {};
@@ -329,14 +332,24 @@ export async function runDoctor(options = {}) {
     checks["ready-profile"] = check("ready-profile", "Ready model profile", "required", "missing", `configuration failed to load: ${statusError}`, "fix the configuration error, then run project_doctor again");
   } else if (ready.length) {
     checks["ready-profile"] = check("ready-profile", "Ready model profile", "required", "ok", `ready: ${ready.map(([name, profile]) => `${name} (${profile.family})`).join(", ")}`);
-  } else if (blockedFamilies.length) {
+  } else if (blockedFamilies.length || familyless.length) {
+    const details = [];
+    const fixes = [];
+    if (blockedFamilies.length) {
+      details.push(`ready backends of ${blockedFamilies.join(", ")} are not in allowed_families`);
+      fixes.push(`add ${blockedFamilies.map((family) => `"${family}"`).join(" or ")} to allowed_families in ${projectFile}`);
+    }
+    if (familyless.length) {
+      details.push(`profile ${familyless.map((name) => `"${name}"`).join(", ")} has no model family`);
+      fixes.push(`set "family" on profile ${familyless.map((name) => `"${name}"`).join(", ")} in models.json and list that family in allowed_families`);
+    }
     checks["ready-profile"] = check(
       "ready-profile",
       "Ready model profile",
       "required",
       "missing",
-      `no ready profile; ready backends of ${blockedFamilies.join(", ")} are not in allowed_families`,
-      `add ${blockedFamilies.map((family) => `"${family}"`).join(" or ")} to allowed_families in ${projectFile}, or make a profile of an allowed family ready (coordinator_status lists the setup steps)`,
+      `no ready profile; ${details.join("; ")}`,
+      `${fixes.join("; ")}; or make a profile of an allowed family ready (coordinator_status lists the setup steps)`,
     );
   } else {
     checks["ready-profile"] = check(

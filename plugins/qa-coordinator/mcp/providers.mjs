@@ -948,8 +948,12 @@ export async function status(options = {}) {
           ready: false,
           family_allowed: false,
           ready_if_allowed: probe.ready,
-          reason: `family "${probe.family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`,
-          setup: `add "${family}" to allowed_families in ${PROJECT_OVERRIDE_NAME}`,
+          reason: family
+            ? `family "${probe.family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`
+            : `profile "${name}" has no model family, so ${PROJECT_OVERRIDE_NAME} cannot allow it`,
+          setup: family
+            ? `add "${family}" to allowed_families in ${PROJECT_OVERRIDE_NAME}`
+            : `set "family" on profile "${name}" in models.json`,
         });
       } else {
         backends.push(probe);
@@ -1299,8 +1303,13 @@ export async function askProfile(profileName, prompt, options = {}) {
       const denied = [routed, called].find((family) => !allowed.includes(String(family || "").toLowerCase()));
       if (denied !== undefined) blocked.push({ backend, family: denied });
     }
+    for (const entry of blocked) {
+      entry.reason = entry.family
+        ? `family "${entry.family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`
+        : `backend "${entry.backend.id}" has no model family, so ${PROJECT_OVERRIDE_NAME} cannot allow it`;
+    }
     if (blocked.length === configured.backends.length) {
-      throw new Error(`profile "${profileName}" is not ready: family "${blocked[0].family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`);
+      throw new Error(`profile "${profileName}" is not ready: ${blocked[0].reason}`);
     }
   }
   const profile = { ...configured, backends: configured.backends.filter((b) => !blocked.some((x) => x.backend === b)) };
@@ -1309,10 +1318,10 @@ export async function askProfile(profileName, prompt, options = {}) {
   const timeoutMs = options.timeoutMs || (limits.timeout_seconds || 300) * 1000;
   const maxOut = options.maxOutputTokens || limits.max_output_tokens || 8000;
   const images = Array.isArray(options.images) ? options.images : [];
-  const errors = blocked.map(({ backend, family }) => ({
+  const errors = blocked.map(({ backend, reason }) => ({
     backend: backend.id,
     transport: backend.transport,
-    error: `family "${family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`,
+    error: reason,
     code: "FAMILY_NOT_ALLOWED",
   }));
 
