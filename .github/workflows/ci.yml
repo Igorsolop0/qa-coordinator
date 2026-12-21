@@ -19,4 +19,4 @@ jobs:
       - name: Run MCP tests with a clean PATH
         run: |
           NODE_BIN="$(dirname "$(command -v node)")"
-          PATH="$NODE_BIN" node --test plugins/qa-coordinator/test/server.test.mjs
+          PATH="$NODE_BIN" node --test plugins/qa-coordinator/test/*.test.mjs

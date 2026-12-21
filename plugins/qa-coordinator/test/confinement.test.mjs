@@ -4,19 +4,32 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { confinePath, projectDirectory } from "../mcp/providers.mjs";
+import {
+  askProfile,
+  confinePath,
+  loadConfig,
+  projectDirectory,
+  resolveRunOutputPath,
+  runDirectory,
+  writeRunOutput,
+} from "../mcp/providers.mjs";
+import { callTool } from "../mcp/server.mjs";
 
 const here = resolve(fileURLToPath(import.meta.url), "..");
 const serverPath = resolve(here, "../mcp/server.mjs");
@@ -45,6 +58,12 @@ process.stdin.on("end", () => {
 });
 `);
   chmodSync(cli, 0o755);
+  const whereCli = join(top, "where-cli");
+  writeFileSync(whereCli, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => process.stdout.write("CWD:" + process.cwd()));
+`);
+  chmodSync(whereCli, 0o755);
 
   const config = join(top, "models.json");
   writeFileSync(config, JSON.stringify({
@@ -63,6 +82,10 @@ process.stdin.on("end", () => {
           supportsImages: true,
           family: "openai",
         }],
+      },
+      where: {
+        family: "openai",
+        backends: [{ id: "where-cli", transport: "cli", command: whereCli, args: [], promptMode: "stdin", family: "openai" }],
       },
     },
   }));
@@ -116,8 +139,28 @@ function spawnMcpServer(env, cwd) {
   return { rpc, ask, close };
 }
 
-function runScript(sb, args) {
-  return spawnSync(process.execPath, [scriptPath, ...args], { cwd: sb.project, env: sb.env, encoding: "utf8" });
+function runScript(sb, args, cwd = sb.project) {
+  return spawnSync(process.execPath, [scriptPath, ...args], { cwd, env: sb.env, encoding: "utf8", timeout: 8000 });
+}
+
+function mkfifo(path) {
+  spawnSync("/usr/bin/mkfifo", [path], { stdio: "ignore" });
+  assert.ok(statSync(path).isFIFO(), `mkfifo ${path}`);
+}
+
+function withProcessEnv(env, fn) {
+  const previous = { ...process.env };
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("QA_")) delete process.env[key];
+  }
+  Object.assign(process.env, env);
+  const restore = () => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  };
+  return Promise.resolve().then(fn).finally(restore);
 }
 
 test("confinePath rejects symlinks that lead outside the roots, dangling or not", () => {
@@ -308,4 +351,250 @@ test("ask-model.mjs confines the prompt, images and output", () => {
 test("ask-model.mjs exports only what it exported before", async () => {
   const mod = await import(scriptPath);
   assert.deepEqual(Object.keys(mod).sort(), ["ask", "loadConfig", "status"]);
+});
+
+test("a CLI reviewer runs in the project root when no cwd is given (stdio server and script)", async () => {
+  const sb = makeSandbox();
+  writeFileSync(join(sb.project, "prompt.md"), "where");
+  const mcp = spawnMcpServer(sb.env, sb.outside);
+  try {
+    const res = await mcp.ask({ profile: "where" });
+    assert.equal(res.text, `CWD:${sb.project}`);
+    const inRun = await mcp.ask({ profile: "where", cwd: sb.run });
+    assert.equal(inRun.text, `CWD:${sb.run}`);
+
+    const script = runScript(sb, ["where", join(sb.project, "prompt.md"), "where.md"], sb.run);
+    assert.equal(script.status, 0, script.stderr);
+    assert.equal(readFileSync(join(sb.run, "where.md"), "utf8"), `CWD:${sb.project}\n`);
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
+});
+
+test("hard links are refused for the output path, images and the script prompt", async () => {
+  const sb = makeSandbox();
+  writeFileSync(join(sb.outside, "target.md"), "outside\n");
+  linkSync(join(sb.outside, "target.md"), join(sb.run, "hard.md"));
+  writeFileSync(join(sb.outside, "secret.png"), PNG);
+  linkSync(join(sb.outside, "secret.png"), join(sb.project, "hard.png"));
+  writeFileSync(join(sb.outside, "secret.md"), "secret");
+  linkSync(join(sb.outside, "secret.md"), join(sb.project, "hard-prompt.md"));
+  writeFileSync(join(sb.project, "prompt.md"), "check this");
+  const mcp = spawnMcpServer(sb.env);
+  try {
+    const output = await mcp.ask({ output_path: "hard.md" });
+    assert.match(output.error, /hard link/);
+    const image = await mcp.ask({ images: ["hard.png"] });
+    assert.match(image.error, /hard link/);
+    assert.deepEqual(sb.backendCalls(), []);
+    assert.equal(readFileSync(join(sb.outside, "target.md"), "utf8"), "outside\n");
+
+    const prompt = runScript(sb, ["mock", "hard-prompt.md", "out.md"]);
+    assert.equal(prompt.status, 1);
+    assert.match(prompt.stderr, /hard link/);
+    const scriptOut = runScript(sb, ["mock", "prompt.md", "hard.md"]);
+    assert.equal(scriptOut.status, 1);
+    assert.match(scriptOut.stderr, /hard link/);
+    assert.throws(() => writeRunOutput("hard.md", "x", sb.env), /hard link/);
+    assert.equal(readFileSync(join(sb.outside, "target.md"), "utf8"), "outside\n");
+    assert.deepEqual(sb.backendCalls(), []);
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
+});
+
+test("writeRunOutput writes nothing when the path changes after it was opened", () => {
+  const sb = makeSandbox();
+  try {
+    mkdirSync(join(sb.run, "sub"));
+    assert.throws(
+      () => writeRunOutput("sub/out.md", "payload", sb.env, {
+        afterOpen: () => {
+          renameSync(join(sb.run, "sub"), join(sb.run, "sub-moved"));
+          symlinkSync(sb.outside, join(sb.run, "sub"));
+        },
+      }),
+      /changed/,
+    );
+    assert.equal(existsSync(join(sb.outside, "out.md")), false);
+    assert.equal(statSync(join(sb.run, "sub-moved", "out.md")).size, 0);
+
+    writeFileSync(join(sb.run, "swap.md"), "old\n");
+    assert.throws(
+      () => writeRunOutput("swap.md", "payload", sb.env, {
+        afterOpen: () => {
+          unlinkSync(join(sb.run, "swap.md"));
+          writeFileSync(join(sb.run, "swap.md"), "new\n");
+        },
+      }),
+      /changed/,
+    );
+    assert.equal(readFileSync(join(sb.run, "swap.md"), "utf8"), "new\n");
+
+    assert.equal(writeRunOutput("swap.md", "replaced", sb.env), join(sb.run, "swap.md"));
+    assert.equal(readFileSync(join(sb.run, "swap.md"), "utf8"), "replaced\n");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a FIFO or directory is refused as an image, prompt or output, and nothing blocks (stdio server and script)", async () => {
+  const sb = makeSandbox();
+  mkfifo(join(sb.project, "hang.png"));
+  mkdirSync(join(sb.project, "folder.png"));
+  mkfifo(join(sb.project, "hang-prompt.md"));
+  mkdirSync(join(sb.project, "folder-prompt.md"));
+  mkfifo(join(sb.run, "pipe.md"));
+  writeFileSync(join(sb.project, "prompt.md"), "check this");
+  const mcp = spawnMcpServer(sb.env);
+  try {
+    const fifoImage = await mcp.ask({ images: ["hang.png"] });
+    assert.match(fifoImage.error, /image path is not a regular file: .*hang\.png/);
+    const folderImage = await mcp.ask({ images: ["folder.png"] });
+    assert.match(folderImage.error, /image path is not a regular file: .*folder\.png/);
+    const fifoOutput = await mcp.ask({ output_path: "pipe.md" });
+    assert.match(fifoOutput.error, /output path is not a regular file: pipe\.md/);
+    assert.deepEqual(sb.backendCalls(), []);
+
+    for (const [args, message] of [
+      [["mock", "hang-prompt.md", "out.md"], /prompt path is not a regular file: hang-prompt\.md/],
+      [["mock", "folder-prompt.md", "out.md"], /prompt path is not a regular file: folder-prompt\.md/],
+      [["mock", "prompt.md", "out.md", "hang.png"], /image path is not a regular file: .*hang\.png/],
+      [["mock", "prompt.md", "pipe.md"], /output path is not a regular file: pipe\.md/],
+    ]) {
+      const res = runScript(sb, args);
+      assert.equal(res.error, undefined, `${args.join(" ")}: ${res.error?.message}`);
+      assert.equal(res.status, 1, `${args.join(" ")}: ${res.stdout}${res.stderr}`);
+      assert.match(res.stderr, message);
+    }
+    assert.deepEqual(sb.backendCalls(), []);
+    assert.throws(() => writeRunOutput("pipe.md", "x", sb.env), /output path is not a regular file/);
+    assert.ok(statSync(join(sb.run, "pipe.md")).isFIFO());
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
+});
+
+test("askProfile confines cwd even without images, before any backend runs", async () => {
+  const sb = makeSandbox();
+  try {
+    mkdirSync(join(sb.project, "sub"));
+    writeFileSync(join(sb.project, "file.txt"), "x");
+    await assert.rejects(() => askProfile("mock", "hi", { env: sb.env, cwd: sb.outside }), /cwd is outside the allowed/);
+    await assert.rejects(() => askProfile("mock", "hi", { env: sb.env, cwd: "/" }), /cwd is outside the allowed/);
+    await assert.rejects(() => askProfile("mock", "hi", { env: sb.env, cwd: "../outside" }), /cwd is outside the allowed/);
+    await assert.rejects(() => askProfile("mock", "hi", { env: sb.env, cwd: "file.txt" }), /cwd is not a directory/);
+    assert.deepEqual(sb.backendCalls(), []);
+
+    assert.equal((await askProfile("where", "hi", { env: sb.env, cwd: "sub" })).text, `CWD:${join(sb.project, "sub")}`);
+    assert.equal((await askProfile("where", "hi", { env: sb.env, cwd: sb.run })).text, `CWD:${sb.run}`);
+    assert.equal((await askProfile("where", "hi", { env: sb.env })).text, `CWD:${sb.project}`);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("an output_path that cannot be written as a file is refused before the model runs or the budget moves", async () => {
+  const sb = makeSandbox();
+  try {
+    mkdirSync(join(sb.run, "subdir"));
+    writeFileSync(join(sb.run, "existing.md"), "kept\n");
+    writeFileSync(join(sb.project, "prompt.md"), "check this");
+    const cases = [
+      [".", /output path is the run directory itself/],
+      ["subdir/..", /output path is the run directory itself/],
+      ["~/runs", /output path is the run directory itself/],
+      ["subdir", /output path is a directory: subdir/],
+      ["existing.md/child.md", /output path has a parent that is not a directory: existing\.md\/child\.md/],
+      ["existing.md/deeper/child.md", /output path has a parent that is not a directory/],
+    ];
+    for (const [target, message] of cases) {
+      assert.throws(() => resolveRunOutputPath(target, sb.env), message, target);
+    }
+    assert.equal(resolveRunOutputPath("subdir/new.md", sb.env), join(sb.run, "subdir", "new.md"));
+    assert.equal(resolveRunOutputPath("existing.md", sb.env), join(sb.run, "existing.md"));
+
+    await withProcessEnv(sb.env, async () => {
+      const budget = async () => {
+        const st = await callTool("coordinator_status", { run_id: "unwritable" });
+        return [st.calls_used, st.process_calls_used];
+      };
+      const before = await budget();
+      for (const [target, message] of cases) {
+        await assert.rejects(
+          () => callTool("ask_model", { profile: "mock", prompt: "review", output_path: target, run_id: "unwritable" }),
+          message,
+          target,
+        );
+      }
+      assert.deepEqual(await budget(), before);
+      assert.deepEqual(sb.backendCalls(), []);
+    });
+
+    for (const [target, message] of cases) {
+      const res = runScript(sb, ["mock", "prompt.md", target]);
+      assert.equal(res.status, 1, `${target}: ${res.stdout}${res.stderr}`);
+      assert.match(res.stderr, message);
+    }
+    assert.deepEqual(sb.backendCalls(), []);
+    assert.equal(readFileSync(join(sb.run, "existing.md"), "utf8"), "kept\n");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a leading ~ in QA_COORDINATOR_RUN_DIR, QA_COORDINATOR_PROJECT_DIR and QA_COORDINATOR_CONFIG is the home directory", async () => {
+  const sb = makeSandbox();
+  try {
+    const home = { HOME: sb.home };
+    assert.equal(runDirectory({ ...home, QA_COORDINATOR_RUN_DIR: "~/.qa-runs" }), join(sb.home, ".qa-runs"));
+    assert.equal(runDirectory({ ...home, QA_COORDINATOR_RUN_DIR: "~" }), sb.home);
+    assert.equal(projectDirectory({ ...home, QA_COORDINATOR_PROJECT_DIR: "~/proj" }), join(sb.home, "proj"));
+    assert.equal(projectDirectory({ ...home, QA_COORDINATOR_PROJECT_DIR: "~" }), sb.home);
+
+    const config = join(sb.home, "models.json");
+    writeFileSync(config, readFileSync(sb.env.QA_COORDINATOR_CONFIG));
+    const env = {
+      ...sb.env,
+      QA_COORDINATOR_RUN_DIR: "~/runs",
+      QA_COORDINATOR_PROJECT_DIR: `~/../project`,
+      QA_COORDINATOR_CONFIG: "~/models.json",
+    };
+    assert.equal(loadConfig({ env }).path, config);
+    assert.equal(projectDirectory(env), sb.project);
+
+    const mcp = spawnMcpServer(env);
+    try {
+      const saved = await mcp.ask({ output_path: "tilde-env.md" });
+      assert.equal(saved.saved_to, join(sb.run, "tilde-env.md"));
+      assert.equal(readFileSync(join(sb.run, "tilde-env.md"), "utf8"), "MOCK_OK:::review\n");
+      assert.equal(existsSync(join(sb.project, "~")), false);
+    } finally {
+      mcp.close();
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("a FIFO named like the project file fails every tool with an error instead of blocking the server", async () => {
+  const sb = makeSandbox();
+  mkfifo(join(sb.project, "qa-coordinator.project.json"));
+  const mcp = spawnMcpServer(sb.env);
+  try {
+    for (const name of ["project_doctor", "coordinator_status"]) {
+      const res = await mcp.rpc("tools/call", { name, arguments: {} });
+      const text = res.result.content[0].text;
+      assert.match(text, /qa-coordinator\.project\.json is not a regular file/, `${name}: ${text.slice(0, 300)}`);
+    }
+    const asked = await mcp.ask({});
+    assert.match(asked.error, /qa-coordinator\.project\.json is not a regular file/);
+    assert.deepEqual(sb.backendCalls(), []);
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
 });
