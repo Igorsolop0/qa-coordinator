@@ -1,14 +1,15 @@
 ---
 name: qa-coordinator
 description: |
-  Coordinate a multi-model QA run: a qa-skills writer skill authors the tests or the test plan,
-  models from other vendors review them through the local qa-coordinator MCP server, a blind reader
-  looks for gaps, and the project's own gate commands decide. Checks first that the project has
-  stated what the run needs, and starts nothing until it has.
+  Coordinate a multi-model QA run: test generation, independent test/PR review, bias and
+  blind-spot checks, shift-left test design checks, and triage of red Playwright runs.
   Use when the user says "use the qa-coordinator", "coordinate this QA run", "run the multi-model
   QA coordinator", "generate tests and have another model review them", "cross-model review",
   "check this test plan for bias", or asks Claude Code to split QA work across models and bring
   back only the decisions that are theirs.
+  A qa-skills skill writes, models of other families review through the local qa-coordinator MCP
+  server, and the project's own gate commands decide. Checks first that the project has stated
+  what the run needs, and starts nothing until it has.
   Not for: a single skill run with no second opinion (call that skill directly), or discussing
   the workflow without running it.
 argument-hint: "Goal: <what done means, and the check that proves it>"
@@ -124,8 +125,11 @@ When `ok` is false:
    - `model-policy`: ask which model families may receive project code and write
      `allowed_families` to `qa-coordinator.project.json` in the project root. Show the families of
      the profiles that `coordinator_status` lists, so the user picks from real ones.
-   - `ready-profile`: no allowed profile is signed in or has a key. The user signs in to a CLI or
-     exports a key (see the plugin's SETUP.md), or widens `allowed_families`.
+   - `ready-profile`: no allowed profile is signed in or has a key. The user signs in to a CLI,
+     adds an API key (see the plugin's SETUP.md), or widens `allowed_families`. The server probes
+     CLI logins on every call, so a new login counts at once. It reads keys from the environment it
+     started with, so a new key counts only after the user starts Claude Code again with the key
+     in its environment.
 
    Edits to the instruction file and the project file change the user's project: show each one and
    make it only after the user says yes.
@@ -178,8 +182,10 @@ carry on. They do not stop the run, but some of them change what later steps do:
 - **Reads:** `common.md` and `${CLAUDE_SKILL_DIR}/references/routing.md`.
 - **Leaves:** `status.json`, one `route-<lane>.json` per lane, and the rows of the Lanes and Models
   used tables in `STATE.md`.
-- **Stops the run:** no ready profile for a role the run needs. For sensitive work,
-  `dual_review_possible: false` holds that lane until the user decides (step 5).
+- **Stops the run:** no ready reviewer (`recommended.reviewer` is null). For sensitive work,
+  `dual_review_possible: false` holds that lane until the user decides (step 5). A null
+  `recommended.author` does not stop the run: the writer runs in your own session, so your own
+  profile need not be ready or allowed on the server.
 
 Call `coordinator_status` with the `run_id`. It shows, per profile, `ready`, `family`,
 `active_backend` and `active_transport`, and for the run `calls_used` against `max_calls_per_run`.
