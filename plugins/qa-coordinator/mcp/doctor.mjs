@@ -8,6 +8,7 @@ import {
   confinePath,
   envValue,
   loadConfig,
+  pluginRoot,
   projectDirectory,
   runDirectory,
   status,
@@ -16,10 +17,10 @@ import {
 const PLAYWRIGHT_CONFIGS = ["ts", "mts", "js", "mjs", "cjs"].map((ext) => `playwright.config.${ext}`);
 
 const SECTIONS = [
-  { id: "project-profile", title: "Project profile section", severity: "required", heading: "Project profile", hint: "what is tested, environments, auth, test users and the API description" },
-  { id: "gate-commands", title: "Gate commands section", severity: "required", heading: "Gate commands", hint: "the lint, typecheck and test commands in backticks or a fenced block" },
+  { id: "project-profile", title: "Project profile section", severity: "recommended", heading: "Project profile", hint: "what is tested, environments, auth, test users and the API description" },
+  { id: "gate-commands", title: "Gate commands section", severity: "recommended", heading: "Gate commands", hint: "the lint, typecheck and test commands in backticks or a fenced block" },
   { id: "test-conventions", title: "Test conventions section", severity: "recommended", heading: "Test conventions", hint: "layout, naming, fixtures, tags and test data rules" },
-  { id: "skills-table", title: "Skills section", severity: "recommended", heading: "Skills", hint: "a table of which qa-skills:* skill handles which task" },
+  { id: "skills-table", title: "Skills section", severity: "recommended", heading: "Skills", hint: "a table of which bundled QA skill handles which task" },
   { id: "boundaries", title: "Boundaries section", severity: "recommended", heading: "Boundaries", hint: "what agents must not edit, run or send" },
 ];
 
@@ -246,14 +247,31 @@ function rawTestDir(projectFile, projectDir) {
   }
 }
 
+const BUNDLED_SKILLS = [
+  "api-contract-reviewer",
+  "api-contract-writer",
+  "e2e-writer",
+  "pw-failure-triage",
+  "pw-project-bootstrap",
+  "pw-test-review",
+  "qa-shift-left",
+];
+
+function bundledSkillsState() {
+  const missing = BUNDLED_SKILLS.filter((name) => !isFile(join(pluginRoot, "skills", name, "SKILL.md")));
+  return { missing, ok: missing.length === 0 };
+}
+
 function qaSkillsState(env) {
+  const bundled = bundledSkillsState();
+  if (bundled.ok) return { file: join(pluginRoot, "skills"), installed: true, key: "qa-coordinator bundled skills", bundled: true };
   const claudeDir = resolve(envValue(env, "CLAUDE_CONFIG_DIR") || join(envValue(env, "HOME") || homedir(), ".claude"));
   const file = join(claudeDir, "plugins", "installed_plugins.json");
   try {
     const plugins = JSON.parse(readText(file))?.plugins;
     if (!plugins || typeof plugins !== "object" || Array.isArray(plugins)) return { file, installed: null };
     const key = Object.keys(plugins).find((name) => {
-      if (name !== "qa-skills" && !name.startsWith("qa-skills@")) return false;
+      if (name !== "qa-skills" && !name.startsWith("qa-skills@") && name !== "qa-coordinator" && !name.startsWith("qa-coordinator@")) return false;
       const entry = plugins[name];
       return Array.isArray(entry) ? entry.length > 0 : Boolean(entry);
     });
@@ -344,7 +362,7 @@ export async function runDoctor(options = {}) {
       "required",
       "missing",
       `no AGENTS.md or CLAUDE.md in ${testDir}${testDir === projectDir ? "" : ` or ${projectDir}`}${outsideNote}${testDirNote}`,
-      `run the qa-skills:pw-project-bootstrap skill, or write AGENTS.md in ${testDir} with the sections Project profile, Gate commands, Test conventions, Skills, Boundaries`,
+      `run the pw-project-bootstrap skill, or write AGENTS.md in ${testDir} with the sections Project profile, Gate commands, Test conventions, Skills, Boundaries`,
     );
 
   for (const section of SECTIONS) {
@@ -373,14 +391,16 @@ export async function runDoctor(options = {}) {
   const suggestion = JSON.stringify(suggestedFamilies.length ? suggestedFamilies : ["<family>"]);
   if (configError) {
     checks["model-policy"] = check("model-policy", "Allowed model families", "required", "missing", configError, "fix the configuration error named in detail, then run project_doctor again");
+  } else if (policy.policy_mode === "unrestricted") {
+    checks["model-policy"] = check("model-policy", "Allowed model families", "required", "ok", "policy_mode unrestricted: any connected model family may receive project code, including families connected later");
   } else if (policy.allowed_families === null) {
     checks["model-policy"] = check(
       "model-policy",
       "Allowed model families",
       "required",
       "missing",
-      projectFileExists ? `allowed_families is not set in ${projectFile}` : `${projectFile} does not exist`,
-      `add "allowed_families": ${suggestion} to ${projectFile}`,
+      projectFileExists ? `policy_mode and allowed_families are not set in ${projectFile}` : `${projectFile} does not exist`,
+      `ask the user, then write "policy_mode": "unrestricted" or "policy_mode": "restricted" with "allowed_families": ${suggestion} to ${projectFile}`,
     );
   } else if (policy.allowed_families.length === 0) {
     checks["model-policy"] = check(
@@ -475,12 +495,14 @@ export async function runDoctor(options = {}) {
     );
 
   const qaSkills = qaSkillsState(env);
-  if (qaSkills.installed === null) {
-    checks["qa-skills"] = check("qa-skills", "qa-skills plugin", "recommended", "unknown", `cannot read ${qaSkills.file}`, "check with /plugin in Claude Code that the qa-skills plugin is installed");
+  if (qaSkills.bundled) {
+    checks["qa-skills"] = check("qa-skills", "Bundled QA skills", "recommended", "ok", "the seven QA skills are bundled in this plugin");
+  } else if (qaSkills.installed === null) {
+    checks["qa-skills"] = check("qa-skills", "Bundled QA skills", "recommended", "unknown", `cannot read ${qaSkills.file}`, "reinstall the qa-coordinator plugin so the bundled QA skills are present");
   } else if (qaSkills.installed) {
-    checks["qa-skills"] = check("qa-skills", "qa-skills plugin", "recommended", "ok", `${qaSkills.key} is listed in ${qaSkills.file}`);
+    checks["qa-skills"] = check("qa-skills", "Bundled QA skills", "recommended", "ok", `${qaSkills.key} is listed in ${qaSkills.file}`);
   } else {
-    checks["qa-skills"] = check("qa-skills", "qa-skills plugin", "recommended", "missing", `qa-skills is not listed in ${qaSkills.file}`, "install the qa-skills plugin in Claude Code: /plugin install qa-skills@<marketplace>");
+    checks["qa-skills"] = check("qa-skills", "Bundled QA skills", "recommended", "missing", `bundled QA skills are missing from ${join(pluginRoot, "skills")}`, "reinstall the qa-coordinator plugin");
   }
 
   const dualTitle = "Two reviewer families for any author";

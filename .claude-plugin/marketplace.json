@@ -5,15 +5,15 @@
     "url": "https://github.com/Igorsolop0"
   },
   "metadata": {
-    "description": "Marketplace for the qa-coordinator multi-model QA plugin + MCP server.",
-    "version": "0.2.0"
+    "description": "Marketplace for the qa-coordinator plugin: bundled QA skills + multi-model MCP server.",
+    "version": "0.3.0"
   },
   "plugins": [
     {
       "name": "qa-coordinator",
       "source": "./plugins/qa-coordinator",
-      "description": "Multi-model QA coordinator skill + hybrid CLI-subscription & OpenAI-compatible MCP server.",
-      "version": "0.2.0",
+      "description": "QA coordinator with seven bundled skills, coverage-gap flow, and hybrid CLI-subscription & OpenAI-compatible MCP server.",
+      "version": "0.3.0",
       "category": "qa"
     }
   ]

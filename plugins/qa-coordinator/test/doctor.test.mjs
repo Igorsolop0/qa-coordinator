@@ -174,8 +174,10 @@ test("doctor on an empty project reports every required gap with a fix", async (
     assert.equal(report.instruction_file, null);
     assert.equal(report.ok, false);
     assert.deepEqual(report.checks.map((c) => c.id), CHECK_IDS);
-    assert.deepEqual(report.missing_required, ["instructions", "project-profile", "gate-commands", "model-policy"]);
+    assert.deepEqual(report.missing_required, ["instructions", "model-policy"]);
     assert.deepEqual(report.missing_recommended, [
+      "project-profile",
+      "gate-commands",
       "test-conventions",
       "skills-table",
       "boundaries",
@@ -189,7 +191,9 @@ test("doctor on an empty project reports every required gap with a fix", async (
     const checks = byId(report);
     assert.equal(checks["ready-profile"].status, "ok");
     assert.equal(checks["dual-review"].status, "missing");
-    assert.equal(checks["qa-skills"].status, "unknown");
+    assert.equal(checks["qa-skills"].status, "ok");
+    assert.equal(checks["project-profile"].severity, "recommended");
+    assert.equal(checks["gate-commands"].severity, "recommended");
     for (const check of report.checks) {
       assert.ok(["required", "recommended"].includes(check.severity), check.id);
       assert.ok(["ok", "missing", "unknown"].includes(check.status), check.id);
@@ -202,11 +206,11 @@ test("doctor on an empty project reports every required gap with a fix", async (
         assert.ok(check.fix.trim() && !check.fix.includes("\n"), `${check.id} needs a one-line fix`);
       }
     }
-    assert.match(checks.instructions.fix, /qa-skills:pw-project-bootstrap/);
+    assert.match(checks.instructions.fix, /pw-project-bootstrap/);
     for (const section of ["AGENTS.md", "Project profile", "Gate commands", "Test conventions", "Skills", "Boundaries"]) {
       assert.ok(checks.instructions.fix.includes(section), section);
     }
-    assert.match(checks["model-policy"].fix, /"allowed_families": \["google","openai"\]/);
+    assert.match(checks["model-policy"].fix, /policy_mode/);
     assert.ok(checks["model-policy"].fix.includes(join(box.project, "qa-coordinator.project.json")));
   } finally {
     box.cleanup();
@@ -373,6 +377,8 @@ test("project policy keys load, validate their types, and are never profiles", a
       allowed_families: ["openai", "google"],
       sensitive_terms: ["bonus", "loyalty points"],
       test_dir: "qa",
+      policy_mode: "restricted",
+      allow_paid_fallback: false,
     });
     assert.deepEqual(Object.keys(loaded.config.profiles), ["gpt", "gemini"]);
     assert.equal(loaded.config.profiles.gpt.backends[0].model, "gpt-custom");
@@ -399,11 +405,11 @@ test("project policy keys load, validate their types, and are never profiles", a
     const safe = loadConfig({ env: box.env });
     assert.deepEqual(Object.keys(safe.config.profiles), ["gpt", "gemini"]);
     assert.equal(Object.getPrototypeOf(safe.config.profiles), Object.prototype);
-    assert.deepEqual(safe.config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null });
+    assert.deepEqual(safe.config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null, policy_mode: null, allow_paid_fallback: false });
     await assert.rejects(() => askProfile("toString", "hi", { env: box.env }), /unknown profile "toString"/);
 
     rmSync(projectFile);
-    assert.deepEqual(loadConfig({ env: box.env }).config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null });
+    assert.deepEqual(loadConfig({ env: box.env }).config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null, policy_mode: null, allow_paid_fallback: false });
   } finally {
     box.cleanup();
   }
@@ -560,17 +566,10 @@ test("qa-skills, dual-review, ready-profile and a broken project file", async ()
     writeFileSync(box.configPath, JSON.stringify({ replace_defaults: true, profiles: { gpt: cliProfile("gpt", "openai", box.cli) } }));
     box.installPlugins("{ not json");
     let checks = byId(await runDoctor({ env: box.env }));
-    assert.equal(checks["qa-skills"].status, "unknown");
+    assert.equal(checks["qa-skills"].status, "ok");
+    assert.match(checks["qa-skills"].detail, /bundled/);
     assert.equal(checks["dual-review"].status, "missing");
     assert.equal(checks["ready-profile"].status, "ok");
-
-    box.installPlugins({ version: 2, plugins: { "other@team-tools": [{ scope: "user" }], "qa-skills@team-tools": [] } });
-    checks = byId(await runDoctor({ env: box.env }));
-    assert.equal(checks["qa-skills"].status, "missing");
-    assert.match(checks["qa-skills"].fix, /qa-skills/);
-
-    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
-    assert.equal(byId(await runDoctor({ env: box.env }))["qa-skills"].status, "ok");
 
     box.write("qa-coordinator.project.json", { allowed_families: ["xai"] });
     checks = byId(await runDoctor({ env: box.env }));

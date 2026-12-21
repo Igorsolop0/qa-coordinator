@@ -1,7 +1,7 @@
 {
   "name": "qa-coordinator",
-  "version": "0.2.0",
-  "description": "Multi-model QA coordinator for Claude Code: checks that the project states what a run needs, then routes test generation, independent review, and bias checks across CLI subscriptions (Codex, Antigravity, Claude, OpenCode) and OpenAI-compatible APIs (DeepSeek, GLM, OpenRouter, xAI, Ollama) on top of the qa-skills plugin.",
+  "version": "0.3.0",
+  "description": "Unified QA plugin for Claude Code: coverage-gap analysis, bundled Playwright API/E2E skills, and multi-model review across CLI subscriptions and OpenAI-compatible APIs.",
   "author": {
     "name": "Ihor Solopii",
     "url": "https://github.com/Igorsolop0"

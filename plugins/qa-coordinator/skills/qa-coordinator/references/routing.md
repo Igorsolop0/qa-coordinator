@@ -1,4 +1,4 @@
-# Model routing for QA lanes (v0.2.0)
+# Model routing for QA lanes (v0.3.0)
 
 `qa-coordinator` separates **who writes** from **who reviews** and **who reads for blind spots**.
 The MCP server's `route_qa_task` picks ready profiles by model family, from what
@@ -8,16 +8,16 @@ The MCP server's `route_qa_task` picks ready profiles by model family, from what
 
 | Lane | Use it for | Skill |
 |---|---|---|
-| `shift-left` | a test plan, before or after implementation | `qa-skills:qa-shift-left` |
-| `test-gen` | writing API or browser tests | `qa-skills:api-contract-writer` or `qa-skills:e2e-writer` |
-| `api-contract-review` | reviewing API contract tests | `qa-skills:api-contract-reviewer` |
-| `e2e-review` | reviewing browser tests | `qa-skills:pw-test-review` |
-| `failure-triage` | a red run | `qa-skills:pw-failure-triage` |
+| `shift-left` | a test plan, before or after implementation | `qa-shift-left` |
+| `test-gen` | writing API or browser tests | `api-contract-writer` or `e2e-writer` |
+| `api-contract-review` | reviewing API contract tests | `api-contract-reviewer` |
+| `e2e-review` | reviewing browser tests | `pw-test-review` |
+| `failure-triage` | a red run | `pw-failure-triage` |
 | `bias-audit` | a blind read only | none |
 
 `route_qa_task` also accepts the older lane names `test-plan`, `api-tests`, `e2e-tests`,
 `test-review`, `bias-check` and `red-run`. Its `skill` field names the skill without the
-`qa-skills:` prefix.
+plugin prefix; invoke bundled skills as `qa-coordinator:<name>`.
 
 The order in which the server tries candidates for author, reviewer and bias reader lives in the
 server, and `route_qa_task` applies it at run time to the profiles that are ready. Read the
@@ -27,7 +27,7 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
 ## Rules
 
 - **Independence:** never let the author's model review its own output. Pass `author_profile` to
-  `route_qa_task`; when a `qa-skills:*` writer runs in the coordinator's session or subagent, that is
+  `route_qa_task`; when a bundled writer runs in the coordinator's session or subagent, that is
   the coordinator's own profile.
 - **Family, not just profile name:** routing compares `family`, the vendor of the model that
   answers (`openai`, `anthropic`, `google`, `deepseek`, `zhipu`, `xai`, `meta`, `alibaba`,
@@ -51,14 +51,14 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
     `meta`, `qwen` to `alibaba`, `mistral` to `mistral`). A backend that declares `family: "local"`
     but sends elsewhere (for example `OLLAMA_BASE_URL` on another host) reports a configuration
     error and is not used.
-- **`allowed_families`:** the project lists, in `qa-coordinator.project.json`, the model families
-  that may receive its code. A profile of any other family is reported `ready: false` with the
-  reason `family "<x>" is not allowed by qa-coordinator.project.json`, `ask_*` refuses it, and
+- **Model policy:** `qa-coordinator.project.json` sets `policy_mode`. `"unrestricted"` allows any
+  connected family, including one connected later. `"restricted"` enforces `allowed_families`.
+  A profile of a family that is not allowed is reported `ready: false`, `ask_*` refuses it, and
   routing never recommends it. A gateway's `operator` sees the code too (`agy`: `google`,
   `openrouter`: `openrouter`; `opencode` has none, it calls the providers directly), so a gateway is
   allowed only when its operator and its model family are both listed; otherwise the reason names
   `gateway operator "<x>"`. Independence in routing uses the model family only. Do not reach a
-  refused family another way. Without the key the server does not restrict families, and
+  refused family another way. Without a policy the server does not restrict families, and
   `project_doctor` reports `model-policy` as missing, so a run does not start.
 - **Dual-reviewer rule:** work is sensitive when `description` contains one of the built-in generic
   money, auth or privacy words, or one of the project's `sensitive_terms` (whole words, case
@@ -94,10 +94,10 @@ The server runs these; the skill never calls a model CLI itself.
 
 | Profile / preset | CLI binary | Family | Auth probe | Headless invocation |
 |---|---|---|---|---|
-| `gpt` (`codex`) | `codex` | `openai` | `codex login status` | `codex exec --ephemeral --sandbox read-only --skip-git-repo-check -` (prompt via stdin) |
+| `gpt` (`codex`) | `codex` | `openai` | `codex login status` | `codex exec --json --ephemeral --sandbox read-only --skip-git-repo-check -` (prompt via stdin; images via `-i`) |
 | `gemini` (`antigravity`) | `agy` | gateway, operator `google`; `google` without a model | `agy login --status` | prompt on stdin, `--mode plan --sandbox --disable-slash-commands --output-format text` |
 | `gemini` (`gemini-cli`) | `gemini` | `google` | `gemini auth status` | prompt on stdin, `--approval-mode default` (headless plan mode can exit into YOLO, so it is not used) |
-| `claude` (`claude`) | `claude` | `anthropic` | `claude auth status` | `claude -p --permission-mode plan --tools "" --strict-mcp-config --setting-sources user --disable-slash-commands --output-format text` (prompt on stdin, without `--bare`, so the project's MCP servers, hooks, settings and commands stay out) |
+| `claude` (`claude`) | `claude` | `anthropic` | `claude auth status --json` | `claude -p --permission-mode plan --tools "" --strict-mcp-config --setting-sources user --disable-slash-commands --output-format json` (prompt on stdin; images use `--input-format stream-json --output-format stream-json --verbose`) |
 | `opencode` (`opencode`) | `opencode` | gateway, no operator; unknown without a model | `opencode auth list --format json` | `opencode run --archived --agent plan` (prompt on stdin; images via `--file`) |
 
 The system text of a call goes into the stdin prompt for every preset, never on the command line.
@@ -110,8 +110,10 @@ probes again; `route_qa_task`, `project_doctor` and `ask_*` reuse a result for u
 `ask_*` skips a CLI whose probe says it is signed out, so the fallback chain moves on instead of
 waiting for an interactive login.
 
-A CLI backend attaches images only when it has both `supportsImages` and an `imageFlag`; any
-other CLI backend fails that call so the fallback chain can reach an image-capable API.
+A CLI backend attaches images when it has `supportsImages` and either an `imageFlag` (Codex `-i`)
+or Claude stream-json. Any other CLI backend fails that call so the chain can reach an
+image-capable backend. Paid API fallback stays off unless `allow_paid_fallback` is true, except
+when no signed-in CLI can serve the call.
 
 ### OpenAI-compatible and Gemini APIs
 
