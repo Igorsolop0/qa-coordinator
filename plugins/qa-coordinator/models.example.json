@@ -1,5 +1,5 @@
 {
-  "$comment": "Copy to ./models.json or ~/.config/qa-coordinator/models.json (or set QA_COORDINATOR_CONFIG). Never put secrets here — use CLI login or env var names only.",
+  "$comment": "Copy to ~/.config/qa-coordinator/models.json or set QA_COORDINATOR_CONFIG. Do not place a full models.json in a project checkout. Project files may only use qa-coordinator.project.json to select profiles and model IDs. Never put secrets here — use CLI login or env var names only. Set replace_defaults to true to ignore built-in profiles. Disable a profile with enabled:false or backends:[].",
   "limits": {
     "max_output_tokens": 8000,
     "timeout_seconds": 300,

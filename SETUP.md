@@ -1,7 +1,7 @@
 # Setup — qa-coordinator v0.2.0
 
 ## Prerequisites
-- Node.js 20+ (tested on Node 24; zero external npm dependencies).
+- Node.js 20+ (tested on Node 22 and 24; zero external npm dependencies).
 - Claude Code with `qa-skills@qa-claude-skills` installed.
 - At least one independent reviewer backend: either a **signed-in CLI subscription** (recommended, no API keys needed) or an **API key** / local Ollama.
 
@@ -14,26 +14,39 @@ claude plugin install qa-coordinator@qa-coordinator-local
 
 (Or once pushed to GitHub: `claude plugin marketplace add https://github.com/Igorsolop0/qa-coordinator`.)
 
+The plugin MCP server inherits the parent environment. Do not put API keys in `.mcp.json`. Unset `${VAR}` placeholders are treated as missing.
+
 ## 2. Connect providers (Option A: existing subscriptions via CLI — no API keys)
 
-Just like T3 Code, `qa-coordinator` wraps official unmodified local CLI binaries and reuses your existing subscription login:
+`qa-coordinator` wraps official local CLI binaries in a read-only or plan mode and reuses your existing subscription login:
 
 - **ChatGPT Plus / Pro (`gpt` profile):**
   ```bash
   codex login
+  codex login status
   ```
 - **Google / Antigravity (`gemini` profile):**
   ```bash
-  agy   # sign in once interactively with your Google account
+  agy login
+  agy login --status
   ```
 - **Claude Pro / Max (`claude` profile):**
   ```bash
   claude auth login
+  claude auth status
   ```
 - **OpenCode (`opencode` profile):**
   ```bash
   opencode auth login
+  opencode auth list
   ```
+- **Gemini CLI fallback:**
+  ```bash
+  gemini auth login
+  gemini auth status
+  ```
+
+A CLI counts as ready only when the binary is on `PATH` and the auth probe succeeds.
 
 ## 3. Connect providers (Option B: OpenAI-compatible or Gemini API keys)
 
@@ -48,23 +61,29 @@ export OPENROUTER_API_KEY="..."    # https://openrouter.ai/api/v1
 export XAI_API_KEY="..."           # https://api.x.ai/v1
 ```
 
-For **local Ollama**, no key is required (`http://127.0.0.1:11434/v1`, override with `OLLAMA_BASE_URL` / `QA_OLLAMA_MODEL`).
+For **local Ollama**, no key is required (`http://127.0.0.1:11434/v1`, override with `OLLAMA_BASE_URL` / `QA_OLLAMA_MODEL`). The profile is ready only when the server answers `GET /api/tags` and the configured model is pulled.
 
-## 4. Optional custom `models.json`
+## 4. Optional custom config
 
-The MCP server searches for config in this order:
+The MCP server loads a full provider config from exactly one of:
 1. `QA_COORDINATOR_CONFIG` (env var)
-2. `./models.json` (current working directory)
-3. `<plugin-root>/models.json`
-4. `~/.config/qa-coordinator/models.json`
-5. Built-in defaults (works with zero config file!)
+2. `~/.config/qa-coordinator/models.json`
+3. Built-in defaults
 
-To customize profiles, models, or fallback chains:
+It does **not** load `./models.json` from the project directory or the plugin root. A project file with a custom `command`, `args`, `authProbe`, or `base_url` would otherwise be able to run commands or send API keys to another server.
+
+To customize profiles, models, fallback chains, or to set `replace_defaults: true`:
 
 ```bash
 mkdir -p ~/.config/qa-coordinator
 cp plugins/qa-coordinator/models.example.json ~/.config/qa-coordinator/models.json
 ```
+
+Disable a built-in profile with `"enabled": false` or `"backends": []`.
+
+A project may add `qa-coordinator.project.json` to select profile enablement and model IDs only. That file cannot set `command`, `args`, `authProbe`, `base_url`, or `api_key_env`.
+
+`ask_*` tools write `output_path` only inside `QA_COORDINATOR_RUN_DIR` (default `~/.qa-coordinator-runs`). Image paths must resolve inside the project directory or that run directory.
 
 ## 5. Verify readiness & run tests
 

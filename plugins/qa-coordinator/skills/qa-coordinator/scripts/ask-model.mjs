@@ -3,7 +3,7 @@
 // Usage:
 //   node ask-model.mjs <profile> <prompt.md> <out.md> [image.png|jpg|webp ...]
 //   node ask-model.mjs --check            show which profiles/backends are ready (never prints keys)
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { askProfile, loadConfig, status } from "../../../mcp/providers.mjs";
@@ -11,12 +11,20 @@ import { askProfile, loadConfig, status } from "../../../mcp/providers.mjs";
 export { askProfile as ask, loadConfig, status };
 
 const fail = (msg, code = 1) => { console.error(`ask-model: ${msg}`); process.exit(code); };
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-if (isMain) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
   const [profile, promptPath, outPath, ...images] = process.argv.slice(2);
   if (profile === "--check") {
-    console.log(JSON.stringify(status(), null, 2));
+    console.log(JSON.stringify(await status(), null, 2));
     process.exit(0);
   }
   if (!profile || !promptPath || !outPath) {

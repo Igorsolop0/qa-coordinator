@@ -18,16 +18,7 @@ allowed-tools:
   - Glob
   - Grep
   - AskUserQuestion
-  - Bash(node *)
-  - Bash(npx playwright test*)
-  - Bash(npm run *)
-  - Bash(npx tsc*)
-  - Bash(npx eslint*)
-  - Bash(bun *)
-  - Bash(codex exec*)
-  - Bash(agy -p*)
-  - Bash(claude -p*)
-  - Bash(opencode run*)
+  - Bash(node plugins/qa-coordinator/skills/qa-coordinator/scripts/ask-model.mjs *)
   - Bash(git status*)
   - Bash(git diff*)
   - Bash(git log*)
@@ -38,7 +29,7 @@ allowed-tools:
 # QA Coordinator (v0.2.0)
 
 You route, gate and report; the QA skills and the other models write and review. You do not write
-tests yourself: test generation goes to an author lane that runs Ihor's `qa-skills` skill for that job.
+tests yourself: test generation goes to an author lane that runs the matching `qa-skills` skill for that job.
 
 Independent review and bias lanes run through the local `qa-coordinator` MCP server
 (`coordinator_status`, `route_qa_task`, `ask_model`, `ask_gpt`, `ask_gemini`), which supports:
@@ -108,10 +99,12 @@ project.
 
 ## The gate (deterministic, run by you or a gate lane)
 
-A candidate passes only when all of these hold, with the real output saved in the run directory:
-`npm run typecheck`, `npm run lint`, the new or changed tests green three times in a row
-(`--repeat-each=3`), and each new test shown to fail once (mutation check from `pw-test-review`).
-Check that the tests you name actually ran. A gate PASS is evidence, not permission.
+A candidate passes only when the gate commands named in the project's `AGENTS.md` succeed, with the
+real output saved in the run directory. Use those project commands for typecheck, lint, and the test
+runner. If `AGENTS.md` does not name them, ask the user instead of assuming `npm` or `npx`.
+The new or changed tests must be green three times in a row, and each new test must be shown to fail
+once (mutation check from `pw-test-review`). Check that the tests you name actually ran.
+A gate PASS is evidence, not permission.
 
 ## Permissions
 

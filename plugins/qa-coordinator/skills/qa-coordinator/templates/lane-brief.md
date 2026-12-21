@@ -19,7 +19,7 @@ Read <run-dir>/common.md first, then the test project's `AGENTS.md`.
 - Secrets: never print values from `.env`.
 
 ## Done means
-- <exact checks>: `npm run typecheck`, `npm run lint`, the new tests with `--repeat-each=3`, each new test shown to fail once.
+- <exact checks>: the typecheck, lint, and test commands from the project's `AGENTS.md`; the new tests green three times in a row; each new test shown to fail once.
 - Evidence paths for each check.
 
 ## Delivery
