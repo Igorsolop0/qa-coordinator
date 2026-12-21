@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { askProfile, CLI_PRESETS, loadConfig, status } from "../mcp/providers.mjs";
+import { askProfile, buildCliInvocation, CLI_PRESETS, loadConfig, status } from "../mcp/providers.mjs";
 import { SENSITIVE, callTool } from "../mcp/server.mjs";
 
 const here = resolve(fileURLToPath(import.meta.url), "..");
@@ -942,12 +942,23 @@ test("CLI presets pin read-only flags and dual review reports when only one fami
   assert.ok(CLI_PRESETS.antigravity.args.includes("--sandbox"));
   assert.ok(CLI_PRESETS.claude.args.includes("plan"));
   assert.equal(CLI_PRESETS.claude.args[CLI_PRESETS.claude.args.indexOf("--tools") + 1], "");
+  assert.ok(CLI_PRESETS.claude.args.includes("--strict-mcp-config"));
+  assert.equal(CLI_PRESETS.claude.args[CLI_PRESETS.claude.args.indexOf("--setting-sources") + 1], "user");
+  assert.ok(CLI_PRESETS.claude.args.includes("--disable-slash-commands"));
+  assert.equal(CLI_PRESETS.claude.systemFlag, undefined);
+  assert.ok(CLI_PRESETS.antigravity.args.includes("--disable-slash-commands"));
   assert.equal(CLI_PRESETS["gemini-cli"].args[CLI_PRESETS["gemini-cli"].args.indexOf("--approval-mode") + 1], "default");
   assert.ok(CLI_PRESETS.opencode.args.includes("plan"));
   for (const preset of Object.values(CLI_PRESETS)) {
     assert.equal(preset.promptMode, "stdin");
     assert.ok(Array.isArray(preset.authProbe) && preset.authProbe.length > 0);
   }
+  const claudeBackend = loadConfig({ env: { HOME: tmpdir(), QA_COORDINATOR_PROJECT_DIR: tmpdir() } }).config.profiles.claude.backends[0];
+  const system = "-- reviewer rules\n" + "r".repeat(5000);
+  const invocation = buildCliInvocation(claudeBackend, { prompt: "review this", system });
+  assert.ok(!invocation.args.some((arg) => arg.includes("reviewer rules")), invocation.args.join(" "));
+  assert.ok(!invocation.args.includes("--append-system-prompt"));
+  assert.equal(invocation.stdinData, `<system>\n${system}\n</system>\n\nreview this`);
 
   const dir = mkdtempSync(join(tmpdir(), "qa-coord-dual-"));
   const { argScript } = createTempMockScripts(dir);

@@ -76,7 +76,7 @@ export const CLI_PRESETS = {
   antigravity: {
     command: "agy",
     // No -p: when stdin is not a TTY, agy reads the prompt from stdin.
-    args: ["--mode", "plan", "--sandbox", "--output-format", "text"],
+    args: ["--mode", "plan", "--sandbox", "--disable-slash-commands", "--output-format", "text"],
     modelFlag: "--model",
     promptMode: "stdin",
     loginCommand: "agy login",
@@ -100,10 +100,22 @@ export const CLI_PRESETS = {
   },
   claude: {
     command: "claude",
-    // Do not pass --bare: it disables subscription login. Empty --tools disables built-in tools.
-    args: ["-p", "--permission-mode", "plan", "--tools", "", "--output-format", "text"],
+    // Do not pass --bare: it disables subscription login. Empty --tools disables built-in tools;
+    // the other flags keep the project's MCP servers, hooks, settings and commands out of the reviewer.
+    args: [
+      "-p",
+      "--permission-mode",
+      "plan",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--setting-sources",
+      "user",
+      "--disable-slash-commands",
+      "--output-format",
+      "text",
+    ],
     modelFlag: "--model",
-    systemFlag: "--append-system-prompt",
     promptMode: "stdin",
     loginCommand: "claude auth login",
     authProbe: ["auth", "status"],
