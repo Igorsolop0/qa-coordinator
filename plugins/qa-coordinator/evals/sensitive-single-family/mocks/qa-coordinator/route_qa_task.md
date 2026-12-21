@@ -6,14 +6,22 @@
   "sensitive": true,
   "dual_review_possible": false,
   "reason": "dual review needs two ready model families distinct from the author; found 1",
-  "reviewers": ["gpt"],
+  "reviewers": [
+    "gpt"
+  ],
   "recommended": {
     "author": null,
     "reviewer": "gpt",
-    "reviewers": ["gpt"],
+    "reviewers": [
+      "gpt"
+    ],
     "bias_reader": null
   },
-  "ready_profiles": ["gpt"],
+  "bias_reader_note": "no ready profile of a known family is left outside the author's family and the reviewers",
+  "skipped": [],
+  "ready_profiles": [
+    "gpt"
+  ],
   "scoring": {
     "formula": "frequency (1-10) * severity (1-10)",
     "blocking_threshold": 15,

@@ -6,14 +6,23 @@
   "sensitive": false,
   "dual_review_possible": true,
   "reason": null,
-  "reviewers": ["gpt"],
+  "reviewers": [
+    "gpt"
+  ],
   "recommended": {
     "author": "claude",
     "reviewer": "gpt",
-    "reviewers": ["gpt"],
-    "bias_reader": "gpt"
+    "reviewers": [
+      "gpt"
+    ],
+    "bias_reader": null
   },
-  "ready_profiles": ["claude", "gpt"],
+  "bias_reader_note": "no ready profile of a known family is left outside the author's family and the reviewers",
+  "skipped": [],
+  "ready_profiles": [
+    "gpt",
+    "claude"
+  ],
   "scoring": {
     "formula": "frequency (1-10) * severity (1-10)",
     "blocking_threshold": 15,

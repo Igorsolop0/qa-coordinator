@@ -20,7 +20,8 @@ allowed-tools:
   - Glob
   - Grep
   - AskUserQuestion
-  - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/ask-model.mjs" *)'
+  - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/ask-model.mjs" --check*)'
+  - Bash(date*)
   - Bash(git status*)
   - Bash(git diff*)
   - Bash(git log*)
@@ -66,15 +67,18 @@ server, because only the server counts the call budget of a run.
   point a run at another project from here. If `project_dir` in the doctor output is not the
   project the user means, stop and ask them to start Claude Code again with
   `QA_COORDINATOR_PROJECT_DIR` set to it: the server reads its environment when it starts.
-- **Instruction file.** The project's rules live in `AGENTS.md`, or in `CLAUDE.md` when the project
-  keeps them there. Use `instruction_file` from the doctor output, never an assumed name. If that
-  file imports another one with `@path`, read the imported file too.
+- **Instruction files.** The project's rules live in `AGENTS.md`, in `CLAUDE.md`, or in both, and
+  `CLAUDE.md` can import more files with `@path`. Read every file in `instruction_files` from the
+  doctor output, never an assumed name: a required section can sit in any of them, and the
+  `detail` of its check names the file. `instruction_file` is the first of them, and the one you
+  add a missing section to.
 - **Project file.** `qa-coordinator.project.json` in the project root holds `allowed_families`,
   `sensitive_terms`, `test_dir` and the profile selections.
-- **Run directory.** One folder per run under `QA_COORDINATOR_RUN_DIR` (default
-  `~/.qa-coordinator-runs`; use the user's value if they set one), for example
-  `~/.qa-coordinator-runs/<project>-<YYYYMMDD-HHMM>/`. It has to be there, because `ask_*` writes
-  `output_path` only inside that folder. It also keeps run files out of the project's commits.
+- **Run directory.** One folder per run under `run_dir` from the doctor output, for example
+  `<run_dir>/<project>-<YYYYMMDD-HHMM>/`. Take `run_dir` from the output and do not assume the
+  default (`~/.qa-coordinator-runs`): the user can move it with `QA_COORDINATOR_RUN_DIR`, and
+  `ask_*` writes `output_path` only inside that folder. It also keeps run files out of the
+  project's commits.
 - **This skill's files.** Templates in `${CLAUDE_SKILL_DIR}/templates/`, routing rules in
   `${CLAUDE_SKILL_DIR}/references/routing.md`. Everything particular to a product stays in the
   project's instruction file; never edit this skill to fit a project.
@@ -126,8 +130,9 @@ When `ok` is false:
      `allowed_families` to `qa-coordinator.project.json` in the project root. Show the families of
      the profiles that `coordinator_status` lists, so the user picks from real ones.
    - `ready-profile`: no allowed profile is signed in or has a key. The user signs in to a CLI,
-     adds an API key (see the plugin's SETUP.md), or widens `allowed_families`. The server probes
-     CLI logins on every call, so a new login counts at once. It reads keys from the environment it
+     adds an API key (see the plugin's SETUP.md), or widens `allowed_families`. Only
+     `coordinator_status` probes CLI logins every time; the other tools may reuse a result for up
+     to 30 seconds, so call `coordinator_status` after a new login. It reads keys from the environment it
      started with, so a new key counts only after the user starts Claude Code again with the key
      in its environment.
 
@@ -139,6 +144,10 @@ When `ok` is false:
 Before the doctor is ok, the only skill you may run is `qa-skills:pw-project-bootstrap`, and only
 to fix the project with the user.
 
+If `test_dir_exists` is false, the `test_dir` the project names is not a folder yet and the doctor
+read the project root instead. Tell the user, and ask whether the folder is still to be created or
+the setting is wrong.
+
 When `ok` is true, list the ids in `missing_recommended` to the user once, each with its `fix`, and
 carry on. They do not stop the run, but some of them change what later steps do:
 
@@ -147,8 +156,10 @@ carry on. They do not stop the run, but some of them change what later steps do:
 - `sensitive-terms`: only the built-in generic money, auth and privacy words mark work as
   sensitive. When the work touches something the user treats as risky, pass `sensitive: true` to
   `route_qa_task` yourself.
-- `dual-review`: fewer than two model families are ready, so sensitive work cannot get two
-  reviewers. Say so now rather than at step 5.
+- `dual-review`: fewer than three model families are ready. Sensitive work needs two reviewers
+  from two families other than the author's, and the writer runs in your own family, so with two
+  ready families only one independent reviewer is left. Say so now rather than at step 2, where
+  `route_qa_task` will return `dual_review_possible: false` for sensitive work.
 - `qa-skills`: the writer skills come from that plugin. If a `qa-skills:*` skill is not available
   when step 3 needs it, stop that lane and ask the user to install the plugin.
 
@@ -182,8 +193,10 @@ carry on. They do not stop the run, but some of them change what later steps do:
 - **Reads:** `common.md` and `${CLAUDE_SKILL_DIR}/references/routing.md`.
 - **Leaves:** `status.json`, one `route-<lane>.json` per lane, and the rows of the Lanes and Models
   used tables in `STATE.md`.
-- **Stops the run:** no ready reviewer (`recommended.reviewer` is null). For sensitive work,
-  `dual_review_possible: false` holds that lane until the user decides (step 5). A null
+- **Stops the run:** no ready reviewer (`recommended.reviewer` is null), except in the `bias-audit`
+  lane, which has no review step and always returns a null reviewer. For sensitive work,
+  `dual_review_possible: false` holds that lane here, before step 3: show the user the `reason`
+  and start nothing for the lane until they decide (their options are listed in step 5). A null
   `recommended.author` does not stop the run: the writer runs in your own session, so your own
   profile need not be ready or allowed on the server.
 
@@ -206,8 +219,20 @@ Call `route_qa_task` for each lane with:
   can end up reviewing your work.
 
 The result has `recommended.author`, `recommended.reviewer`, `reviewers` (two when `sensitive` is
-true), `recommended.bias_reader`, `dual_review_possible`, `reason` and `skill`. The `skill` field
-names the skill without its plugin prefix; invoke it as `qa-skills:<name>`. The user's explicit
+true, none in `bias-audit`), `recommended.bias_reader`, `dual_review_possible`, `reason` and
+`skill`. The `skill` field names a `qa-skills` skill without its plugin prefix; add the prefix
+when you use it (`qa-skills:<name>`). What you do with it depends on the lane:
+
+- `test-gen` names both writer skills. Run `qa-skills:e2e-writer` for a browser test and
+  `qa-skills:api-contract-writer` for an API test.
+- `api-contract-review` and `e2e-review` name the review skill whose checklist you copy into the
+  review brief (step 5). Do not run that skill as the review.
+- `bias-audit` returns `-`: the lane has no skill.
+- Any other lane: the named skill does the lane's work in step 3.
+
+`skipped` lists ready
+profiles that routing left out because their model family is unknown, each with the fix; show it
+to the user when it holds a profile they expected to see. The user's explicit
 choice of model wins over the recommendation, within `allowed_families`.
 
 Write the planned profile, family, backend and model of each role into `STATE.md`. After each
@@ -332,7 +357,8 @@ Reviewers are wrong too, and a repair built on a wrong claim costs a round.
 - **Leaves:** `bias-<lane>.md`, ending with `BIAS-READY <lane> <clean|gaps-found>`, and its prompt
   as `bias-<lane>.prompt.md`.
 - **Stops:** nothing. When no bias reader is ready, write `Bias reader skipped: <reason>` in
-  `STATE.md` and go on.
+  `STATE.md` and go on. When the route has a `bias_reader_note` (the reader shares a reviewer's
+  family, or none is left), copy it into `STATE.md` and the report.
 
 The reader looks for missing cases, weak or tautological assertions, tests that mirror the
 implementation, and assumptions stated as facts. The prompt rules of step 5 apply here too:

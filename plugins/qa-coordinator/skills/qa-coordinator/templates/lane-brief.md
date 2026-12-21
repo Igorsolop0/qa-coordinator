@@ -5,7 +5,7 @@
      sections and of every file it needs instead of naming paths. Review and bias lanes use
      review-brief.md and bias-brief.md instead of this template. -->
 
-Read <run-dir>/common.md first, then the project's instruction file: <instruction_file from project_doctor>.
+Read <run-dir>/common.md first, then the project's instruction files: <instruction_files from project_doctor>.
 
 ## Goal
 <one paragraph; quote the user's words where they set the target>

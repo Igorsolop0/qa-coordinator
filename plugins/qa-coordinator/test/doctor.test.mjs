@@ -119,7 +119,7 @@ process.exit(2);
 }
 
 function writeCompleteProject(box) {
-  box.write("qa-coordinator.project.json", { allowed_families: ["openai", "google"], sensitive_terms: [], test_dir: "qa" });
+  box.write("qa-coordinator.project.json", { allowed_families: ["openai", "google", "anthropic"], sensitive_terms: [], test_dir: "qa" });
   box.write("qa/AGENTS.md", COMPLETE_AGENTS);
   box.write("qa/playwright.config.ts", "export default {};\n");
   box.write("qa/.env.example", "BASE_URL=\n");
@@ -183,11 +183,12 @@ test("doctor on an empty project reports every required gap with a fix", async (
       "playwright-config",
       "env-example",
       "api-spec",
+      "dual-review",
     ]);
 
     const checks = byId(report);
     assert.equal(checks["ready-profile"].status, "ok");
-    assert.equal(checks["dual-review"].status, "ok");
+    assert.equal(checks["dual-review"].status, "missing");
     assert.equal(checks["qa-skills"].status, "unknown");
     for (const check of report.checks) {
       assert.ok(["required", "recommended"].includes(check.severity), check.id);
@@ -215,6 +216,14 @@ test("doctor on an empty project reports every required gap with a fix", async (
 test("doctor on a complete project is ok and reads test_dir from the project file", async () => {
   const box = sandbox();
   try {
+    writeFileSync(box.configPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        gpt: cliProfile("gpt", "openai", box.cli),
+        gemini: cliProfile("gemini", "google", box.cli),
+        claude: cliProfile("claude", "anthropic", box.cli),
+      },
+    }));
     writeCompleteProject(box);
     const report = await runDoctor({ env: box.env });
     assert.equal(report.ok, true, JSON.stringify(report.checks.filter((c) => c.status !== "ok"), null, 2));
@@ -325,7 +334,7 @@ test("test_dir is confined to the project root", async () => {
   const box = sandbox();
   try {
     await assert.rejects(() => runDoctor({ env: box.env, testDir: "../home" }), /test_dir is outside the project root: \.\.\/home/);
-    await assert.rejects(() => runDoctor({ env: box.env, testDir: box.home }), /test_dir is outside the project root/);
+    await assert.rejects(() => runDoctor({ env: box.env, testDir: box.home }), /test_dir must be a relative path inside the project root: /);
     await assert.rejects(() => runDoctor({ env: box.env, testDir: 5 }), /test_dir must be a string/);
     symlinkSync(box.home, join(box.project, "link"));
     await assert.rejects(() => runDoctor({ env: box.env, testDir: "link" }), /test_dir is outside the project root/);
@@ -612,6 +621,263 @@ test("project_doctor runs through the stdio server", async () => {
     assert.match(escaped.result.content[0].text, /test_dir is outside the project root/);
   } finally {
     mcp.close();
+    box.cleanup();
+  }
+});
+
+test("instruction and project files that link outside the project root do not count", async () => {
+  const box = sandbox();
+  try {
+    const outsideAgents = join(box.root, "outside-AGENTS.md");
+    writeFileSync(outsideAgents, COMPLETE_AGENTS);
+    symlinkSync(outsideAgents, join(box.project, "AGENTS.md"));
+    const outsidePolicy = join(box.root, "outside-policy.json");
+    writeFileSync(outsidePolicy, JSON.stringify({ allowed_families: ["openai"], sensitive_terms: [] }));
+    symlinkSync(outsidePolicy, join(box.project, "qa-coordinator.project.json"));
+    box.write("playwright.config.ts", "export default {};\n");
+    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
+
+    const report = await runDoctor({ env: box.env });
+    const checks = byId(report);
+    assert.equal(report.ok, false);
+    assert.equal(report.instruction_file, null);
+    assert.equal(checks.instructions.status, "missing");
+    assert.match(checks.instructions.detail, /AGENTS\.md.*outside the project root/);
+    assert.equal(checks["project-profile"].status, "missing");
+    assert.equal(checks["model-policy"].status, "missing");
+    assert.match(checks["model-policy"].detail, /qa-coordinator\.project\.json.*outside the project root/);
+    assert.throws(() => loadConfig({ env: box.env }), /qa-coordinator\.project\.json.*outside the project root/);
+
+    rmSync(join(box.project, "AGENTS.md"));
+    rmSync(join(box.project, "qa-coordinator.project.json"));
+    box.write("docs/agents.md", COMPLETE_AGENTS);
+    symlinkSync(join(box.project, "docs", "agents.md"), join(box.project, "AGENTS.md"));
+    box.write("docs/policy.json", { allowed_families: ["openai"], sensitive_terms: [] });
+    symlinkSync(join(box.project, "docs", "policy.json"), join(box.project, "qa-coordinator.project.json"));
+    const inside = byId(await runDoctor({ env: box.env }));
+    assert.equal(inside.instructions.status, "ok");
+    assert.equal(inside["project-profile"].status, "ok");
+    assert.equal(inside["model-policy"].status, "ok");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("required headings match the whole heading text", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", "## Project profile notes\nx\n## Gate commands later\n`npm test`\n## Test conventions and more\n");
+    let checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["project-profile"].status, "missing");
+    assert.equal(checks["gate-commands"].status, "missing");
+    assert.equal(checks["test-conventions"].status, "missing");
+
+    box.write("AGENTS.md", "## Project Profile:\nx\n### 2. gate commands.\n`npm test`\n## **Test conventions**\n");
+    checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["project-profile"].status, "ok");
+    assert.equal(checks["gate-commands"].status, "ok");
+    assert.equal(checks["test-conventions"].status, "ok");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("the doctor lists every instruction file it read and names the file that holds each section", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", "# Notes\n\nnothing here\n");
+    box.write("CLAUDE.md", `${COMPLETE_AGENTS.replace("## Boundaries\nNever edit application code.\n", "")}\nSee @docs/boundaries.md\n`);
+    box.write("docs/boundaries.md", "## Boundaries\nNever edit application code.\n");
+    const report = await runDoctor({ env: box.env });
+    const checks = byId(report);
+    const agents = join(box.project, "AGENTS.md");
+    const claude = join(box.project, "CLAUDE.md");
+    const imported = join(box.project, "docs", "boundaries.md");
+    assert.equal(report.instruction_file, agents);
+    assert.deepEqual(report.instruction_files, [agents, claude, imported]);
+    for (const id of ["project-profile", "gate-commands", "test-conventions", "skills-table"]) {
+      assert.equal(checks[id].status, "ok", id);
+      assert.ok(checks[id].detail.endsWith(` in ${claude}`) || checks[id].detail.includes(` in ${claude} `), `${id}: ${checks[id].detail}`);
+    }
+    assert.equal(checks.boundaries.status, "ok");
+    assert.ok(checks.boundaries.detail.endsWith(` in ${imported}`), checks.boundaries.detail);
+
+    rmSync(agents);
+    rmSync(claude);
+    const none = await runDoctor({ env: box.env });
+    assert.equal(none.instruction_file, null);
+    assert.deepEqual(none.instruction_files, []);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("headings and code inside HTML comments do not count, and an empty fence is not a gate command", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", "# Project\n\n<!--\n## Project profile\n-->\n\n## Gate commands\n\n```bash\n```\n");
+    let checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["project-profile"].status, "missing");
+    assert.equal(checks["gate-commands"].status, "missing");
+    assert.match(checks["gate-commands"].detail, /no inline code or fenced block/);
+
+    box.write("AGENTS.md", [
+      "<!-- ## Project profile -->",
+      "## Gate commands",
+      "<!-- `npm test` -->",
+      "Run the tests. <!-- ```",
+      "npx playwright test",
+      "``` -->",
+      "~~~",
+      "   ",
+      "~~~",
+      "<!--",
+      "```",
+      "-->",
+      "## Test conventions <!-- draft -->",
+      "Never write `<!--` in a template.",
+      "## Skills",
+      "```html",
+      "<!--",
+      "```",
+      "## Boundaries",
+      "",
+    ].join("\n"));
+    checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["project-profile"].status, "missing");
+    assert.equal(checks["gate-commands"].status, "missing");
+    assert.equal(checks["test-conventions"].status, "ok");
+    assert.equal(checks["skills-table"].status, "ok");
+    assert.equal(checks.boundaries.status, "ok");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("a test_dir argument must be relative, and a test_dir that does not exist is reported", async () => {
+  const box = sandbox();
+  try {
+    box.write("qa/AGENTS.md", COMPLETE_AGENTS);
+    await assert.rejects(
+      () => runDoctor({ env: box.env, testDir: join(box.project, "qa") }),
+      { message: `test_dir must be a relative path inside the project root: ${join(box.project, "qa")}` },
+    );
+
+    const present = await runDoctor({ env: box.env, testDir: "qa" });
+    assert.equal(present.test_dir_exists, true);
+    assert.doesNotMatch(byId(present).instructions.detail, /does not exist/);
+
+    box.write("AGENTS.md", COMPLETE_AGENTS);
+    const missing = await runDoctor({ env: box.env, testDir: "nonexistent-subdir" });
+    const checks = byId(missing);
+    assert.equal(missing.test_dir, join(box.project, "nonexistent-subdir"));
+    assert.equal(missing.test_dir_exists, false);
+    assert.equal(missing.instruction_file, join(box.project, "AGENTS.md"));
+    assert.equal(checks.instructions.status, "ok");
+    assert.match(checks.instructions.detail, /; test_dir "nonexistent-subdir" does not exist or is not a directory, so the project root was used$/);
+    assert.equal(checks["project-profile"].status, "ok");
+
+    box.write("qa-coordinator.project.json", { allowed_families: ["openai"], sensitive_terms: [], test_dir: "README.md" });
+    box.write("README.md", "x\n");
+    const fromFile = await runDoctor({ env: box.env });
+    assert.equal(fromFile.test_dir_exists, false);
+    assert.equal(fromFile.ok, true);
+    assert.match(byId(fromFile).instructions.detail, /test_dir "README\.md" does not exist or is not a directory/);
+
+    rmSync(join(box.project, "AGENTS.md"));
+    const nothing = byId(await runDoctor({ env: box.env }));
+    assert.equal(nothing.instructions.status, "missing");
+    assert.match(nothing.instructions.detail, /test_dir "README\.md" does not exist or is not a directory, so the project root was used$/);
+
+    const root = await runDoctor({ env: box.env, testDir: "." });
+    assert.equal(root.test_dir_exists, true);
+    assert.doesNotMatch(byId(root).instructions.detail, /test_dir/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("dual-review is ok only when two reviewer families remain for any author, as route_qa_task sees it", async () => {
+  const box = sandbox();
+  try {
+    writeFileSync(box.configPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: { claude: cliProfile("claude", "anthropic", box.cli), gpt: cliProfile("gpt", "openai", box.cli) },
+    }));
+    let dual = byId(await runDoctor({ env: box.env }))["dual-review"];
+    assert.equal(dual.title, "Two reviewer families for any author");
+    assert.equal(dual.status, "missing");
+    assert.equal(
+      dual.detail,
+      "ready families: anthropic, openai; dual review works only when the author's model is from a third family; with an author from anthropic or openai only one independent reviewer remains",
+    );
+    assert.match(dual.fix, /third model family/);
+    await withProcessEnv(box.env, async () => {
+      const routed = await callTool("route_qa_task", { lane: "e2e-review", sensitive: true, author_profile: "claude" });
+      assert.equal(routed.dual_review_possible, false);
+    });
+
+    writeFileSync(box.configPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        claude: cliProfile("claude", "anthropic", box.cli),
+        gpt: cliProfile("gpt", "openai", box.cli),
+        gemini: cliProfile("gemini", "google", box.cli),
+        custom: { backends: [{ id: "custom-cli", transport: "cli", command: box.cli, args: ["custom"], promptMode: "stdin" }] },
+      },
+    }));
+    dual = byId(await runDoctor({ env: box.env }))["dual-review"];
+    assert.equal(dual.status, "ok");
+    assert.equal(dual.fix, null);
+    assert.match(dual.detail, /^ready families: anthropic, openai, google;/);
+    await withProcessEnv(box.env, async () => {
+      for (const author of ["claude", "gpt", "gemini"]) {
+        const routed = await callTool("route_qa_task", { lane: "e2e-review", sensitive: true, author_profile: author });
+        assert.equal(routed.dual_review_possible, true, author);
+      }
+    });
+
+    writeFileSync(box.configPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        gpt: cliProfile("gpt", "openai", box.cli),
+        gemini: cliProfile("gemini", "google", box.cli),
+        custom: { backends: [{ id: "custom-cli", transport: "cli", command: box.cli, args: ["custom"], promptMode: "stdin" }] },
+      },
+    }));
+    dual = byId(await runDoctor({ env: box.env }))["dual-review"];
+    assert.equal(dual.status, "missing", "a profile of unknown family is no third family");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("project_doctor and coordinator_status return the run directory", async () => {
+  const box = sandbox();
+  try {
+    const env = { ...box.env, QA_COORDINATOR_RUN_DIR: "~/custom-runs" };
+    assert.equal((await runDoctor({ env })).run_dir, join(box.home, "custom-runs"));
+    assert.equal((await runDoctor({ env: box.env })).run_dir, join(box.root, "runs"));
+    await withProcessEnv(env, async () => {
+      assert.equal((await callTool("project_doctor", {})).run_dir, join(box.home, "custom-runs"));
+      assert.equal((await callTool("coordinator_status", {})).run_dir, join(box.home, "custom-runs"));
+    });
+    const { HOME, QA_COORDINATOR_RUN_DIR, ...rest } = box.env;
+    await withProcessEnv({ ...rest, HOME: box.home }, async () => {
+      delete process.env.QA_COORDINATOR_RUN_DIR;
+      assert.equal((await callTool("coordinator_status", {})).run_dir, join(box.home, ".qa-coordinator-runs"));
+    });
+
+    const mcp = spawnServer(box.env);
+    try {
+      const list = (await mcp.rpc("tools/list")).result.tools;
+      for (const name of ["project_doctor", "coordinator_status"]) {
+        assert.match(list.find((t) => t.name === name).description, /run_dir/, name);
+      }
+    } finally {
+      mcp.close();
+    }
+  } finally {
     box.cleanup();
   }
 });
