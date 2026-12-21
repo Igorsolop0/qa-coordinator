@@ -208,7 +208,7 @@ Call `route_qa_task` for each lane with:
   can end up reviewing your work.
 
 The result has `recommended.author`, `recommended.reviewer`, `reviewers` (two when `sensitive` is
-true), `recommended.bias_reader`, `dual_review_possible`, `reason` and `skill`. The `skill` field
+true, none in `bias-audit`), `recommended.bias_reader`, `dual_review_possible`, `reason` and `skill`. The `skill` field
 names the skill without its plugin prefix; invoke it as `qa-skills:<name>`. `skipped` lists ready
 profiles that routing left out because their model family is unknown, each with the fix; show it
 to the user when it holds a profile they expected to see. The user's explicit
