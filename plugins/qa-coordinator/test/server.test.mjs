@@ -452,7 +452,7 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
 
     const list = await mcp.rpc("tools/list");
     const toolNames = list.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["coordinator_status", "route_qa_task", "ask_model", "ask_gpt", "ask_gemini"]);
+    assert.deepEqual(toolNames, ["project_doctor", "coordinator_status", "route_qa_task", "ask_model", "ask_gpt", "ask_gemini"]);
 
     const statusRes = await mcp.rpc("tools/call", { name: "coordinator_status", arguments: {} });
     const statusText = statusRes.result.content[0].text;
@@ -866,9 +866,11 @@ test("JSON-RPC rejects non-objects and failed calls do not consume the budget", 
   }
 });
 
-test("sensitivity matching covers domain words and ignores test-token", () => {
+test("built-in sensitivity covers generic words only and ignores test-token", () => {
   assert.equal(SENSITIVE.test("authentication withdrawal"), true);
-  assert.equal(SENSITIVE.test("deposit refund bonus kyc pii"), true);
+  assert.equal(SENSITIVE.test("deposit refund pii"), true);
+  assert.equal(SENSITIVE.test("welcome bonus"), false);
+  assert.equal(SENSITIVE.test("kyc upload"), false);
   assert.equal(SENSITIVE.test("rename the test-token fixture"), false);
 });
 

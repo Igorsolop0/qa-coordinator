@@ -1,0 +1,592 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { runDoctor } from "../mcp/doctor.mjs";
+import { askProfile, loadConfig, status } from "../mcp/providers.mjs";
+import { callTool } from "../mcp/server.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const serverPath = resolve(here, "../mcp/server.mjs");
+const nodeDir = dirname(process.execPath);
+
+const CHECK_IDS = [
+  "instructions",
+  "project-profile",
+  "gate-commands",
+  "model-policy",
+  "ready-profile",
+  "test-conventions",
+  "skills-table",
+  "boundaries",
+  "sensitive-terms",
+  "playwright-config",
+  "env-example",
+  "api-spec",
+  "qa-skills",
+  "dual-review",
+];
+
+const COMPLETE_AGENTS = `# QA tests
+
+## Project profile
+The API is described by the OpenAPI document at docs/openapi.yaml.
+
+## Gate commands
+- \`npm run lint\`
+
+\`\`\`bash
+# this line is not a heading
+npx playwright test
+\`\`\`
+
+## Test conventions
+One behaviour per test.
+
+## Skills
+| Task | Skill |
+|---|---|
+| API tests | qa-skills:api-contract-writer |
+
+## Boundaries
+Never edit application code.
+`;
+
+function cliProfile(name, family, command) {
+  return {
+    family,
+    backends: [{ id: `${name}-cli`, transport: "cli", command, args: [name], promptMode: "stdin", family }],
+  };
+}
+
+function sandbox(profiles) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "qa-doctor-")));
+  const home = join(root, "home");
+  const project = join(root, "project");
+  const bin = join(root, "bin");
+  for (const dir of [home, project, bin]) mkdirSync(dir);
+
+  const cli = join(bin, "mock-cli");
+  writeFileSync(cli, `#!/usr/bin/env node
+const { join } = require("node:path");
+require("node:fs").writeFileSync(join(process.env.HOME, "called-" + process.argv[2]), "x");
+process.stdout.write("CLI_OK:" + process.argv.slice(2).join("|"));
+`);
+  chmodSync(cli, 0o755);
+  const failCli = join(bin, "mock-fail-cli");
+  writeFileSync(failCli, `#!/usr/bin/env node
+process.stderr.write("not signed in");
+process.exit(2);
+`);
+  chmodSync(failCli, 0o755);
+
+  const configPath = join(root, "models.json");
+  writeFileSync(configPath, JSON.stringify({
+    replace_defaults: true,
+    profiles: profiles || {
+      gpt: cliProfile("gpt", "openai", cli),
+      gemini: cliProfile("gemini", "google", cli),
+    },
+  }));
+
+  const env = {
+    PATH: `${bin}${delimiter}${nodeDir}`,
+    HOME: home,
+    QA_COORDINATOR_CONFIG: configPath,
+    QA_COORDINATOR_RUN_DIR: join(root, "runs"),
+    QA_COORDINATOR_PROJECT_DIR: project,
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  };
+
+  const write = (rel, content) => {
+    const target = join(project, rel);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, typeof content === "string" ? content : JSON.stringify(content));
+    return target;
+  };
+
+  const installPlugins = (content) => {
+    const target = join(home, ".claude", "plugins", "installed_plugins.json");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, typeof content === "string" ? content : JSON.stringify(content));
+  };
+
+  return { root, home, project, bin, cli, failCli, configPath, env, write, installPlugins, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function writeCompleteProject(box) {
+  box.write("qa-coordinator.project.json", { allowed_families: ["openai", "google"], sensitive_terms: [], test_dir: "qa" });
+  box.write("qa/AGENTS.md", COMPLETE_AGENTS);
+  box.write("qa/playwright.config.ts", "export default {};\n");
+  box.write("qa/.env.example", "BASE_URL=\n");
+  box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
+}
+
+function byId(report) {
+  return Object.fromEntries(report.checks.map((c) => [c.id, c]));
+}
+
+function withProcessEnv(env, fn) {
+  const previous = { ...process.env };
+  Object.assign(process.env, env);
+  const restore = () => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  };
+  return Promise.resolve().then(fn).finally(restore);
+}
+
+function spawnServer(env) {
+  const child = spawn(process.execPath, [serverPath], { env, stdio: ["pipe", "pipe", "pipe"] });
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map();
+  let nextId = 1;
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    pending.get(msg.id)?.(msg);
+    pending.delete(msg.id);
+  });
+  const rpc = (method, params = {}) => new Promise((resolvePromise, rejectPromise) => {
+    const id = nextId++;
+    const timer = setTimeout(() => rejectPromise(new Error(`RPC ${method} timed out`)), 8000);
+    pending.set(id, (msg) => {
+      clearTimeout(timer);
+      resolvePromise(msg);
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  });
+  return { rpc, close: () => { rl.close(); child.kill("SIGTERM"); } };
+}
+
+test("doctor on an empty project reports every required gap with a fix", async () => {
+  const box = sandbox();
+  try {
+    const report = await runDoctor({ env: box.env });
+    assert.equal(report.project_dir, box.project);
+    assert.equal(report.test_dir, box.project);
+    assert.equal(report.instruction_file, null);
+    assert.equal(report.ok, false);
+    assert.deepEqual(report.checks.map((c) => c.id), CHECK_IDS);
+    assert.deepEqual(report.missing_required, ["instructions", "project-profile", "gate-commands", "model-policy"]);
+    assert.deepEqual(report.missing_recommended, [
+      "test-conventions",
+      "skills-table",
+      "boundaries",
+      "sensitive-terms",
+      "playwright-config",
+      "env-example",
+      "api-spec",
+    ]);
+
+    const checks = byId(report);
+    assert.equal(checks["ready-profile"].status, "ok");
+    assert.equal(checks["dual-review"].status, "ok");
+    assert.equal(checks["qa-skills"].status, "unknown");
+    for (const check of report.checks) {
+      assert.ok(["required", "recommended"].includes(check.severity), check.id);
+      assert.ok(["ok", "missing", "unknown"].includes(check.status), check.id);
+      assert.equal(typeof check.title, "string");
+      assert.equal(typeof check.detail, "string");
+      if (check.status === "ok") {
+        assert.equal(check.fix, null, check.id);
+      } else {
+        assert.equal(typeof check.fix, "string", check.id);
+        assert.ok(check.fix.trim() && !check.fix.includes("\n"), `${check.id} needs a one-line fix`);
+      }
+    }
+    assert.match(checks.instructions.fix, /qa-skills:pw-project-bootstrap/);
+    for (const section of ["AGENTS.md", "Project profile", "Gate commands", "Test conventions", "Skills", "Boundaries"]) {
+      assert.ok(checks.instructions.fix.includes(section), section);
+    }
+    assert.match(checks["model-policy"].fix, /"allowed_families": \["google","openai"\]/);
+    assert.ok(checks["model-policy"].fix.includes(join(box.project, "qa-coordinator.project.json")));
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("doctor on a complete project is ok and reads test_dir from the project file", async () => {
+  const box = sandbox();
+  try {
+    writeCompleteProject(box);
+    const report = await runDoctor({ env: box.env });
+    assert.equal(report.ok, true, JSON.stringify(report.checks.filter((c) => c.status !== "ok"), null, 2));
+    assert.equal(report.project_dir, box.project);
+    assert.equal(report.test_dir, join(box.project, "qa"));
+    assert.equal(report.instruction_file, join(box.project, "qa", "AGENTS.md"));
+    assert.deepEqual(report.missing_required, []);
+    assert.deepEqual(report.missing_recommended, []);
+    for (const check of report.checks) {
+      assert.equal(check.status, "ok", check.id);
+      assert.equal(check.fix, null, check.id);
+    }
+
+    const override = await runDoctor({ env: box.env, testDir: "" });
+    assert.equal(override.test_dir, join(box.project, "qa"));
+    const root = await runDoctor({ env: box.env, testDir: "." });
+    assert.equal(root.test_dir, box.project);
+    assert.equal(root.instruction_file, null);
+    assert.equal(byId(root).instructions.status, "missing");
+    assert.equal(byId(root)["playwright-config"].status, "missing");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("headings are case-insensitive, # to ###, ignored inside fences, and CLAUDE.md imports count one level inside the root", async () => {
+  const box = sandbox();
+  try {
+    box.write("qa-coordinator.project.json", { allowed_families: ["openai"], sensitive_terms: ["bonus"], test_dir: "qa" });
+    box.write("qa/CLAUDE.md", [
+      "See @../docs/qa-guide.md for the profile.",
+      "Write to mail@example.com for access.",
+      "```",
+      "@../docs/fenced.md",
+      "```",
+      "`@../docs/inline.md`",
+      "@../../outside.md",
+      "",
+    ].join("\n"));
+    box.write("docs/qa-guide.md", [
+      "# project profile",
+      "Swagger UI lives at /docs.",
+      "### GATE COMMANDS",
+      "Run `npm test` three times.",
+      "#### Test conventions",
+      "```md",
+      "## Skills",
+      "```",
+      "~~~",
+      "## Boundaries",
+      "~~~",
+      "@nested.md",
+      "",
+    ].join("\n"));
+    box.write("docs/nested.md", "## Test conventions\n");
+    box.write("docs/fenced.md", "## Skills\n");
+    box.write("docs/inline.md", "## Skills\n");
+    writeFileSync(join(box.root, "outside.md"), "## Boundaries\n");
+
+    const report = await runDoctor({ env: box.env });
+    const checks = byId(report);
+    assert.equal(report.instruction_file, join(box.project, "qa", "CLAUDE.md"));
+    assert.equal(checks.instructions.status, "ok");
+    assert.equal(checks["project-profile"].status, "ok");
+    assert.equal(checks["gate-commands"].status, "ok");
+    assert.equal(checks["api-spec"].status, "ok");
+    assert.equal(checks["test-conventions"].status, "missing");
+    assert.equal(checks["skills-table"].status, "missing");
+    assert.equal(checks.boundaries.status, "missing");
+    assert.ok(checks.boundaries.fix.includes(join(box.project, "qa", "CLAUDE.md")));
+    assert.equal(checks["model-policy"].status, "ok");
+    assert.equal(checks["sensitive-terms"].status, "ok");
+    assert.equal(checks["dual-review"].status, "missing");
+    assert.equal(report.ok, true);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("gate-commands needs code inside its own section", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", [
+      "## Project profile",
+      "## Gate commands",
+      "Run the linter and the tests before you finish.",
+      "#### Details",
+      "Still no command here.",
+      "## Test conventions",
+      "Use `npm test`.",
+      "",
+    ].join("\n"));
+    const report = await runDoctor({ env: box.env });
+    const gate = byId(report)["gate-commands"];
+    assert.equal(gate.status, "missing");
+    assert.match(gate.detail, /no inline code or fenced block/);
+    assert.match(gate.fix, /Gate commands/);
+    assert.equal(byId(report)["test-conventions"].status, "ok");
+
+    box.write("AGENTS.md", "## Gate commands\n#### Details\n~~~bash\nnpm test\n~~~\n");
+    assert.equal(byId(await runDoctor({ env: box.env }))["gate-commands"].status, "ok");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("test_dir is confined to the project root", async () => {
+  const box = sandbox();
+  try {
+    await assert.rejects(() => runDoctor({ env: box.env, testDir: "../home" }), /test_dir is outside the project root: \.\.\/home/);
+    await assert.rejects(() => runDoctor({ env: box.env, testDir: box.home }), /test_dir is outside the project root/);
+    await assert.rejects(() => runDoctor({ env: box.env, testDir: 5 }), /test_dir must be a string/);
+    symlinkSync(box.home, join(box.project, "link"));
+    await assert.rejects(() => runDoctor({ env: box.env, testDir: "link" }), /test_dir is outside the project root/);
+
+    const projectFile = box.write("qa-coordinator.project.json", { test_dir: "../home" });
+    assert.throws(() => loadConfig({ env: box.env }), (err) => err.message.includes(projectFile) && err.message.includes('"test_dir"'));
+    box.write("qa-coordinator.project.json", { test_dir: box.home });
+    assert.throws(() => loadConfig({ env: box.env }), /"test_dir" must be a relative path inside the project root/);
+    box.write("qa-coordinator.project.json", { test_dir: "link" });
+    assert.throws(() => loadConfig({ env: box.env }), /"test_dir" must be a relative path inside the project root/);
+
+    const report = await runDoctor({ env: box.env, projectDir: box.project });
+    const checks = byId(report);
+    assert.equal(report.test_dir, box.project);
+    assert.equal(checks["model-policy"].status, "missing");
+    assert.match(checks["model-policy"].detail, /test_dir/);
+    assert.equal(checks["ready-profile"].status, "missing");
+    assert.equal(report.ok, false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("project policy keys load, validate their types, and are never profiles", async () => {
+  const box = sandbox();
+  try {
+    const projectFile = box.write("qa-coordinator.project.json", {
+      allowed_families: [" OpenAI ", "google"],
+      sensitive_terms: ["bonus", "loyalty points"],
+      test_dir: "qa",
+      gpt: { model: "gpt-custom" },
+    });
+    const loaded = loadConfig({ env: box.env });
+    assert.equal(loaded.project_path, projectFile);
+    assert.deepEqual(loaded.config.policy, {
+      allowed_families: ["openai", "google"],
+      sensitive_terms: ["bonus", "loyalty points"],
+      test_dir: "qa",
+    });
+    assert.deepEqual(Object.keys(loaded.config.profiles), ["gpt", "gemini"]);
+    assert.equal(loaded.config.profiles.gpt.backends[0].model, "gpt-custom");
+
+    for (const [key, value] of [
+      ["allowed_families", "openai"],
+      ["allowed_families", [1]],
+      ["sensitive_terms", "bonus"],
+      ["sensitive_terms", [""]],
+      ["test_dir", 5],
+    ]) {
+      box.write("qa-coordinator.project.json", { [key]: value });
+      assert.throws(
+        () => loadConfig({ env: box.env }),
+        (err) => err.message.includes(projectFile) && err.message.includes(`"${key}"`),
+        `${key}=${JSON.stringify(value)}`,
+      );
+    }
+
+    box.write("qa-coordinator.project.json", { sensitive_terms: [{ command: "x" }] });
+    assert.throws(() => loadConfig({ env: box.env }), /cannot set sensitive_terms\[0\]\.command/);
+
+    box.write("qa-coordinator.project.json", '{"profiles":{"toString":{"model":"x"},"__proto__":{"model":"y"},"constructor":{"enabled":false}}}');
+    const safe = loadConfig({ env: box.env });
+    assert.deepEqual(Object.keys(safe.config.profiles), ["gpt", "gemini"]);
+    assert.equal(Object.getPrototypeOf(safe.config.profiles), Object.prototype);
+    assert.deepEqual(safe.config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null });
+    await assert.rejects(() => askProfile("toString", "hi", { env: box.env }), /unknown profile "toString"/);
+
+    rmSync(projectFile);
+    assert.deepEqual(loadConfig({ env: box.env }).config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null });
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("allowed_families blocks profiles in status and askProfile before any backend runs", async () => {
+  const box = sandbox();
+  try {
+    box.write("qa-coordinator.project.json", { allowed_families: ["google"] });
+    const st = await status({ env: box.env });
+    assert.equal(st.profiles.gpt.ready, false);
+    assert.equal(st.profiles.gpt.reason, 'family "openai" is not allowed by qa-coordinator.project.json');
+    assert.equal(st.profiles.gemini.ready, true);
+    assert.deepEqual(st.policy.allowed_families, ["google"]);
+
+    await assert.rejects(
+      () => askProfile("gpt", "review", { env: box.env, cwd: box.project }),
+      { message: 'profile "gpt" is not ready: family "openai" is not allowed by qa-coordinator.project.json' },
+    );
+    assert.equal(existsSync(join(box.home, "called-gpt")), false);
+
+    const ok = await askProfile("gemini", "review", { env: box.env, cwd: box.project });
+    assert.equal(ok.text, "CLI_OK:gemini");
+
+    const elsewhere = join(box.project, "sub");
+    mkdirSync(elsewhere);
+    await assert.rejects(
+      () => askProfile("gpt", "review", { env: box.env, cwd: elsewhere }),
+      /is not allowed/,
+    );
+    assert.equal(existsSync(join(box.home, "called-gpt")), false);
+
+    box.write("qa-coordinator.project.json", { allowed_families: [] });
+    const none = await status({ env: box.env });
+    assert.equal(none.profiles.gpt.ready, false);
+    assert.equal(none.profiles.gemini.ready, false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("allowlist compares the family routing reports and skips disallowed fallbacks", async () => {
+  const box = sandbox();
+  try {
+    writeFileSync(box.configPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        renamed: {
+          family: "openai",
+          backends: [{
+            id: "renamed-api",
+            transport: "openai-compatible",
+            base_url: "http://127.0.0.1:9/v1",
+            api_key_env: "TEST_KEY",
+            model: "deepseek-flash",
+          }],
+        },
+        mixed: {
+          family: "google",
+          backends: [
+            { id: "google-cli", transport: "cli", command: box.failCli, args: [], promptMode: "stdin", family: "google" },
+            { id: "fallback-cli", transport: "cli", command: box.cli, args: ["fallback"], promptMode: "stdin", family: "deepseek" },
+          ],
+        },
+      },
+    }));
+    box.write("qa-coordinator.project.json", { allowed_families: ["openai", "google"] });
+    const env = { ...box.env, TEST_KEY: "dummy-key-value" };
+
+    const st = await status({ env });
+    assert.equal(st.profiles.renamed.ready, false);
+    assert.equal(st.profiles.renamed.reason, 'family "deepseek" is not allowed by qa-coordinator.project.json');
+    assert.equal(st.profiles.mixed.ready, true);
+    assert.equal(st.profiles.mixed.family, "google");
+    assert.equal(st.profiles.mixed.backends[1].ready, false);
+
+    await assert.rejects(
+      () => askProfile("renamed", "review", { env }),
+      /family "deepseek" is not allowed by qa-coordinator\.project\.json/,
+    );
+    await assert.rejects(
+      () => askProfile("mixed", "review", { env }),
+      (err) => /exited with code 2/.test(err.message) && /fallback-cli.*not allowed/.test(err.message),
+    );
+    assert.equal(existsSync(join(box.home, "called-fallback")), false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("route_qa_task adds project sensitive_terms as whole words and respects the allowlist", async () => {
+  const box = sandbox();
+  try {
+    await withProcessEnv(box.env, async () => {
+      const route = (description) => callTool("route_qa_task", { lane: "api-contract-review", description });
+      assert.equal((await route("welcome bonus landing page")).sensitive, false);
+      assert.equal((await route("KYC upload form")).sensitive, false);
+      assert.equal((await route("wallet payout")).sensitive, true);
+
+      box.write("qa-coordinator.project.json", {
+        sensitive_terms: ["bonus", "kyc", "loyalty points", "rate.limit", "c++", "бонус"],
+      });
+      assert.equal((await route("сторінка бонус")).sensitive, true);
+      assert.equal((await route("сторінка бонуси")).sensitive, false);
+      assert.equal((await route("welcome bonus landing page")).sensitive, true);
+      assert.equal((await route("KYC upload form")).sensitive, true);
+      assert.equal((await route("Loyalty   Points summary")).sensitive, true);
+      assert.equal((await route("rate.limit banner")).sensitive, true);
+      assert.equal((await route("c++ client")).sensitive, true);
+      assert.equal((await route("bonuses list")).sensitive, false);
+      assert.equal((await route("kycx form")).sensitive, false);
+      assert.equal((await route("ratexlimit banner")).sensitive, false);
+      assert.equal((await route("ordinary copy change")).sensitive, false);
+
+      box.write("qa-coordinator.project.json", { allowed_families: ["google"], sensitive_terms: [] });
+      const routed = await route("wallet payout");
+      assert.deepEqual(routed.ready_profiles, ["gemini"]);
+      assert.deepEqual(routed.reviewers, ["gemini"]);
+      assert.equal(routed.dual_review_possible, false);
+    });
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("qa-skills, dual-review, ready-profile and a broken project file", async () => {
+  const box = sandbox();
+  try {
+    writeFileSync(box.configPath, JSON.stringify({ replace_defaults: true, profiles: { gpt: cliProfile("gpt", "openai", box.cli) } }));
+    box.installPlugins("{ not json");
+    let checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["qa-skills"].status, "unknown");
+    assert.equal(checks["dual-review"].status, "missing");
+    assert.equal(checks["ready-profile"].status, "ok");
+
+    box.installPlugins({ version: 2, plugins: { "other@team-tools": [{ scope: "user" }], "qa-skills@team-tools": [] } });
+    checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["qa-skills"].status, "missing");
+    assert.match(checks["qa-skills"].fix, /qa-skills/);
+
+    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
+    assert.equal(byId(await runDoctor({ env: box.env }))["qa-skills"].status, "ok");
+
+    box.write("qa-coordinator.project.json", { allowed_families: ["xai"] });
+    checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["model-policy"].status, "ok");
+    assert.equal(checks["ready-profile"].status, "missing");
+    assert.match(checks["ready-profile"].fix, /openai/);
+    assert.match(checks["ready-profile"].fix, /allowed_families/);
+
+    box.write("qa-coordinator.project.json", { allowed_families: "openai" });
+    const broken = await runDoctor({ env: box.env });
+    checks = byId(broken);
+    assert.equal(broken.ok, false);
+    assert.equal(checks["model-policy"].status, "missing");
+    assert.match(checks["model-policy"].detail, /"allowed_families" must be an array/);
+    assert.equal(checks["ready-profile"].status, "missing");
+    assert.equal(checks["sensitive-terms"].status, "unknown");
+    assert.equal(typeof checks["sensitive-terms"].fix, "string");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("project_doctor runs through the stdio server", async () => {
+  const box = sandbox();
+  const mcp = spawnServer(box.env);
+  try {
+    await mcp.rpc("initialize", { protocolVersion: "2025-06-18" });
+    const list = await mcp.rpc("tools/list");
+    const tool = list.result.tools.find((t) => t.name === "project_doctor");
+    assert.ok(tool, "project_doctor is listed");
+    assert.match(tool.description, /before/i);
+    assert.equal(tool.inputSchema.properties.test_dir.type, "string");
+
+    const empty = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
+    assert.equal(empty.result.isError, undefined);
+    const emptyReport = JSON.parse(empty.result.content[0].text);
+    assert.equal(emptyReport.ok, false);
+    assert.ok(emptyReport.missing_required.includes("instructions"));
+
+    writeCompleteProject(box);
+    const full = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
+    const fullReport = JSON.parse(full.result.content[0].text);
+    assert.equal(fullReport.ok, true, full.result.content[0].text);
+    assert.equal(fullReport.test_dir, join(box.project, "qa"));
+
+    const escaped = await mcp.rpc("tools/call", { name: "project_doctor", arguments: { test_dir: "../home" } });
+    assert.equal(escaped.result.isError, true);
+    assert.match(escaped.result.content[0].text, /test_dir is outside the project root/);
+  } finally {
+    mcp.close();
+    box.cleanup();
+  }
+});

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // qa-coordinator MCP server v0.2.0 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
-// Tools: coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini.
+// Tools: project_doctor, coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini.
 // All ask_* calls are report-only: reviewers return findings and never edit project files.
 
 import { createInterface } from "node:readline";
@@ -15,6 +15,7 @@ import {
   status,
 } from "./providers.mjs";
 import { confineWorkingDirectory, resolveRunOutputPath, writeRunOutput } from "./providers.mjs";
+import { runDoctor } from "./doctor.mjs";
 
 const VERSION = "0.2.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
@@ -74,7 +75,16 @@ const LEGACY_ALIASES = {
   "red-run": "failure-triage",
 };
 
-const SENSITIVE = /\b(money|payments?|credits?|balance|prices?|payouts?|log[- ]?ins?|sign[- ]?ins?|auth(?:entication|orization)?|permissions?|privacy|passwords?|wallets?|billing|checkout|withdrawals?|deposits?|refunds?|bonus(?:es)?|kyc|pii|api[- ]keys?|access[- ]tokens?|auth(?:entication)?[- ]tokens?)\b/i;
+const SENSITIVE = /\b(money|payments?|credits?|balance|prices?|payouts?|log[- ]?ins?|sign[- ]?ins?|auth(?:entication|orization)?|permissions?|privacy|passwords?|wallets?|billing|checkout|withdrawals?|deposits?|refunds?|pii|api[- ]keys?|access[- ]tokens?|auth(?:entication)?[- ]tokens?)\b/i;
+
+function isSensitive(text, projectTerms = []) {
+  if (SENSITIVE.test(text)) return true;
+  const patterns = projectTerms
+    .filter((term) => typeof term === "string" && term.trim())
+    .map((term) => term.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"));
+  if (patterns.length === 0) return false;
+  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${patterns.join("|")})(?![\\p{L}\\p{N}_])`, "iu").test(text);
+}
 
 const callsByRun = new Map();
 
@@ -119,6 +129,16 @@ function pickDistinctFamilies(candidates, profilesMap, count, excludeFamilies) {
 }
 
 const tools = [
+  {
+    name: "project_doctor",
+    description: "Run this first, before route_qa_task or any ask_* call. Read-only check of the project's QA setup: instruction file sections, qa-coordinator.project.json policy, Playwright config, the qa-skills plugin and ready model families. If ok is false, dispatch nothing: show each missing_required check with its fix and offer to fix them with the user.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        test_dir: { type: "string", description: "Test project folder relative to the project root; overrides test_dir from qa-coordinator.project.json." },
+      },
+    },
+  },
   {
     name: "coordinator_status",
     description: "Inspect configured model profiles and backends (CLI binaries, auth readiness, API key env presence). Never prints secret values.",
@@ -258,6 +278,10 @@ async function handleAsk(profile, args) {
 }
 
 export async function callTool(name, args = {}) {
+  if (name === "project_doctor") {
+    return runDoctor({ testDir: args.test_dir });
+  }
+
   if (name === "coordinator_status") {
     const st = await status();
     const runId = runKey(args);
@@ -282,7 +306,7 @@ export async function callTool(name, args = {}) {
     }
     const lane = LANES[laneKey];
     const st = await status();
-    const inferred = SENSITIVE.test(args.description || "");
+    const inferred = isSensitive(String(args.description || ""), st.policy?.sensitive_terms || []);
     const sensitive = typeof args.sensitive === "boolean" ? args.sensitive : inferred;
 
     const authorProfile = typeof args.author_profile === "string" && args.author_profile.trim()

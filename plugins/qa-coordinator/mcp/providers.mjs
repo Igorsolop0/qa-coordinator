@@ -407,9 +407,10 @@ function normalizeProfile(name, raw) {
 function applyProjectOverride(profiles, override) {
   if (!override || typeof override !== "object") return;
   const source = override.profiles && typeof override.profiles === "object" ? override.profiles : override;
+  const reserved = new Set(["limits", "profiles", "allowed_families", "sensitive_terms", "test_dir"]);
   for (const [name, spec] of Object.entries(source)) {
-    if (name === "limits" || name === "profiles" || name.startsWith("$") || name.startsWith("_")) continue;
-    if (!spec || typeof spec !== "object" || !profiles[name]) continue;
+    if (reserved.has(name) || name.startsWith("$") || name.startsWith("_")) continue;
+    if (!spec || typeof spec !== "object" || !Object.hasOwn(profiles, name)) continue;
     if (spec.enabled === false) {
       profiles[name] = { ...profiles[name], enabled: false, backends: [] };
       continue;
@@ -428,7 +429,7 @@ function applyProjectOverride(profiles, override) {
       profiles[name] = {
         ...profiles[name],
         backends: profiles[name].backends.map((b) => {
-          const next = spec.backends[b.id];
+          const next = Object.hasOwn(spec.backends, b.id) ? spec.backends[b.id] : null;
           if (!next || typeof next !== "object" || typeof next.model !== "string" || !next.model.trim()) return b;
           return { ...b, model: next.model.trim(), family: deriveFamily(next.model, b.family) };
         }),
@@ -574,7 +575,7 @@ export function writeRunOutput(target, text, env = process.env) {
 
 export function loadConfig(options = {}) {
   const env = options.env || process.env;
-  const cwd = options.cwd || process.cwd();
+  const projectDir = resolve(options.projectDir || options.cwd || projectDirectory(env));
   const explicit = options.configPath || envValue(env, "QA_COORDINATOR_CONFIG") || null;
   const homeConfig = userConfigPath(env);
 
@@ -605,8 +606,9 @@ export function loadConfig(options = {}) {
     const profileSource = userConfig.profiles && typeof userConfig.profiles === "object"
       ? userConfig.profiles
       : userConfig;
+    const reserved = new Set(["limits", "profiles", "replace_defaults", "replaceDefaults", "allowed_families", "sensitive_terms", "test_dir", "__proto__"]);
     for (const [name, def] of Object.entries(profileSource)) {
-      if (name === "limits" || name === "profiles" || name === "replace_defaults" || name === "replaceDefaults" || name.startsWith("$") || name.startsWith("_")) continue;
+      if (reserved.has(name) || name.startsWith("$") || name.startsWith("_")) continue;
       const norm = normalizeProfile(name, def);
       if (!norm) continue;
       if (!norm.enabled) {
@@ -617,10 +619,35 @@ export function loadConfig(options = {}) {
     }
   }
 
-  const projectPath = resolve(cwd, PROJECT_OVERRIDE_NAME);
+  const projectPath = resolve(projectDir, PROJECT_OVERRIDE_NAME);
+  const policy = { allowed_families: null, sensitive_terms: null, test_dir: null };
   if (existsSync(projectPath)) {
     const project = readJsonFile(projectPath);
+    if (!project || typeof project !== "object" || Array.isArray(project)) {
+      throw new Error(`${projectPath} must contain a JSON object`);
+    }
     assertSafeProjectOverride(project, projectPath);
+    const stringList = (key) => {
+      if (!Object.hasOwn(project, key)) return null;
+      const value = project[key];
+      if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim())) {
+        throw new Error(`${projectPath}: "${key}" must be an array of non-empty strings`);
+      }
+      return value.map((item) => item.trim());
+    };
+    policy.allowed_families = stringList("allowed_families")?.map((family) => family.toLowerCase()) ?? null;
+    policy.sensitive_terms = stringList("sensitive_terms");
+    if (Object.hasOwn(project, "test_dir")) {
+      const value = project.test_dir;
+      const message = `${projectPath}: "test_dir" must be a relative path inside the project root`;
+      if (typeof value !== "string" || isAbsolute(value.trim())) throw new Error(message);
+      try {
+        confinePath(resolve(projectDir, value.trim()), [projectDir]);
+      } catch {
+        throw new Error(message);
+      }
+      policy.test_dir = value.trim();
+    }
     applyProjectOverride(mergedProfiles, project);
     for (const [name, profile] of Object.entries(mergedProfiles)) {
       if (!profile.enabled || profile.backends.length === 0) delete mergedProfiles[name];
@@ -631,7 +658,7 @@ export function loadConfig(options = {}) {
     path: loadedPath,
     source: loadedPath ? "file" : "built-in-defaults",
     project_path: existsSync(projectPath) ? projectPath : null,
-    config: { limits, profiles: mergedProfiles },
+    config: { limits, profiles: mergedProfiles, policy },
   };
 }
 
@@ -908,19 +935,40 @@ export async function probeBackend(backend, options = {}) {
 
 export async function status(options = {}) {
   const { path, source, project_path, config } = loadConfig(options);
+  const allowed = config.policy.allowed_families;
   const profiles = {};
   for (const [name, profile] of Object.entries(config.profiles)) {
     const backends = [];
     for (const backend of profile.backends) {
-      backends.push(await probeBackend(backend, options));
+      const probe = await probeBackend(backend, options);
+      const family = String(probe.family || "").toLowerCase();
+      if (allowed && !allowed.includes(family)) {
+        backends.push({
+          ...probe,
+          ready: false,
+          family_allowed: false,
+          ready_if_allowed: probe.ready,
+          reason: `family "${probe.family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`,
+          setup: `add "${family}" to allowed_families in ${PROJECT_OVERRIDE_NAME}`,
+        });
+      } else {
+        backends.push(probe);
+      }
     }
     const active = backends.find((b) => b.ready) || null;
+    let reason = null;
+    if (!active) {
+      const blocked = backends.find((b) => b.family_allowed === false && b.ready_if_allowed)
+        || (backends.length > 0 && backends.every((b) => b.family_allowed === false) ? backends[0] : null);
+      reason = blocked ? blocked.reason : backends.find((b) => b.reason)?.reason || null;
+    }
     profiles[name] = {
       ready: Boolean(active),
       active_backend: active ? active.id : null,
       active_transport: active ? active.transport : null,
       family: active?.family || profile.family || null,
       description: profile.description,
+      reason,
       backends,
     };
   }
@@ -928,6 +976,7 @@ export async function status(options = {}) {
     config_path: path,
     config_source: source,
     project_path,
+    policy: config.policy,
     profiles,
   };
 }
@@ -1234,18 +1283,38 @@ async function runGeminiApiBackend(backend, { prompt, system, model, images, max
 
 export async function askProfile(profileName, prompt, options = {}) {
   const env = options.env || process.env;
-  const { config } = loadConfig({ configPath: options.configPath, env, cwd: options.cwd });
-  const profile = config.profiles[profileName];
-  if (!profile || profile.backends.length === 0) {
+  const { config } = loadConfig({ configPath: options.configPath, env, projectDir: options.projectDir || projectDirectory(env) });
+  const configured = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : null;
+  if (!configured || configured.backends.length === 0) {
     const known = Object.keys(config.profiles).join(", ");
     throw new Error(`unknown profile "${profileName}"; available profiles: ${known}`);
   }
+
+  const allowed = config.policy.allowed_families;
+  const blocked = [];
+  if (allowed) {
+    for (const backend of configured.backends) {
+      const routed = backend.transport === "cli" ? backend.family : deriveFamily(resolveModel(backend, null, env), backend.family);
+      const called = deriveFamily(resolveModel(backend, options.model, env), backend.family);
+      const denied = [routed, called].find((family) => !allowed.includes(String(family || "").toLowerCase()));
+      if (denied !== undefined) blocked.push({ backend, family: denied });
+    }
+    if (blocked.length === configured.backends.length) {
+      throw new Error(`profile "${profileName}" is not ready: family "${blocked[0].family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`);
+    }
+  }
+  const profile = { ...configured, backends: configured.backends.filter((b) => !blocked.some((x) => x.backend === b)) };
 
   const limits = config.limits || {};
   const timeoutMs = options.timeoutMs || (limits.timeout_seconds || 300) * 1000;
   const maxOut = options.maxOutputTokens || limits.max_output_tokens || 8000;
   const images = Array.isArray(options.images) ? options.images : [];
-  const errors = [];
+  const errors = blocked.map(({ backend, family }) => ({
+    backend: backend.id,
+    transport: backend.transport,
+    error: `family "${family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`,
+    code: "FAMILY_NOT_ALLOWED",
+  }));
 
   for (const backend of profile.backends) {
     const model = resolveModel(backend, options.model, env);
