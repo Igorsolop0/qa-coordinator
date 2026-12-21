@@ -22,7 +22,7 @@ Built to sit on top of [`qa-skills`](https://github.com/Igorsolop0/qa-claude-ski
 
 | Tool | Purpose |
 |---|---|
-| `project_doctor` | Read-only check that the project provides what a run needs (see below). Returns `ok`, `missing_required`, `missing_recommended`, the `instruction_file` it found, and a `fix` for each check |
+| `project_doctor` | Read-only check that the project provides what a run needs (see below). Returns `ok`, `missing_required`, `missing_recommended`, the `instruction_files` it read, the `run_dir` that `output_path` must be inside, and a `fix` for each check |
 | `coordinator_status` | Safely probes local CLI binaries, auth status, Ollama model availability, and env vars (never prints secrets). Reports each profile's model family (`null` when unknown), an `auth_note` when a login probe timed out, and the call counters against `max_calls_per_run` and `max_calls_per_process` |
 | `route_qa_task` | Recommends a ready author, family-independent reviewers, and a bias reader from currently ready profiles. Lists ready profiles of unknown family under `skipped`, and explains a bias reader that shares a reviewer's family, or a missing one, in `bias_reader_note` |
 | `ask_model` | Report-only call to any configured profile (`gpt`, `gemini`, `deepseek`, `glm`, `claude`, `opencode`, `ollama`, etc.) |
@@ -41,13 +41,13 @@ QA_COORDINATOR_PROJECT_DIR=/path/to/project claude
 
 ### Checks
 
-`project_doctor` looks for the instruction file (`AGENTS.md`, or `CLAUDE.md`, which may import `@AGENTS.md`) in `test_dir` or the project root, and for `qa-coordinator.project.json` in the project root. A missing **required** check stops the run; a missing **recommended** check is listed once and recorded in the run record.
+`project_doctor` looks for the instruction file (`AGENTS.md`, or `CLAUDE.md`, which may import `@AGENTS.md`) in `test_dir` or the project root, and for `qa-coordinator.project.json` in the project root. A section can sit in any of the instruction files; a heading inside an HTML comment does not count. A missing **required** check stops the run; a missing **recommended** check is listed once and recorded in the run record.
 
 | Check | Severity | Passes when |
 |---|---|---|
 | `instructions` | required | `AGENTS.md` or `CLAUDE.md` exists |
 | `project-profile` | required | the instruction file has a `Project profile` heading |
-| `gate-commands` | required | a `Gate commands` heading whose section holds at least one inline code span or fenced block |
+| `gate-commands` | required | a `Gate commands` heading whose section holds at least one inline code span or a fenced block that is not empty |
 | `model-policy` | required | `allowed_families` is a non-empty array in the project file |
 | `ready-profile` | required | at least one profile is ready after the allowlist |
 | `test-conventions` | recommended | a `Test conventions` heading |
@@ -58,7 +58,7 @@ QA_COORDINATOR_PROJECT_DIR=/path/to/project claude
 | `env-example` | recommended | `.env.example` in `test_dir` |
 | `api-spec` | recommended | the instruction text mentions OpenAPI or Swagger |
 | `qa-skills` | recommended | the `qa-skills` plugin is installed |
-| `dual-review` | recommended | at least two distinct ready model families |
+| `dual-review` | recommended | at least three distinct ready model families, so that two reviewer families remain whatever the author's family is. With two, sensitive work gets one independent reviewer |
 
 Without an instruction file, the quickest fix is the `qa-skills:pw-project-bootstrap` skill, which interviews you and writes the test project and its `AGENTS.md`.
 

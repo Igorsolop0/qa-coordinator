@@ -1,12 +1,12 @@
 # Run record: <project> <run name>
 
-Append-only below the header; stamp each line with the clock in the same command (`$(date +%H:%M)`).
+Append-only below the header. Stamp each line with the time; take it from `date +%H:%M`, not from memory.
 
 ## Header
 
 - Goal and finish line: <what is covered> proved by <check>.
 - Journey for linked scenarios (before dispatch): <start> → <actions> → <expected result>. Integration owner: <lane>.
-- Test project: <test_dir> · instruction file <instruction_file> read at <time> · base <branch> @ <sha>
+- Test project: <test_dir> · instruction files <instruction_files> read at <time> · base <branch> @ <sha>
 - Run dir: <path> · run_id: <id> · score threshold: <15>
 - Budget: <paid calls allowed? max calls> · server limit `max_calls_per_run`: <n>
 

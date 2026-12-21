@@ -67,10 +67,14 @@ altered copies, one with `coordinator_status` first and one with no doctor call.
   `mocks/qa-coordinator/<tool>.md` replaces the default for that one tool. All mocks are `fixed`.
   Nothing has to be recorded: `--mocks record` records only `type: agent` mocks, and this suite
   has none.
-- `_tools.json` gives the mocked tools their real descriptions and schemas. It holds the current
-  server's `tools/list` plus a `project_doctor` entry written from the contract.
-- Fixed mocks cannot know the run's temporary workspace, so `project_dir` and `test_dir` are `"."`.
-  The real doctor returns absolute paths.
+- The `project_doctor`, `coordinator_status` and `route_qa_task` mocks are the real server's
+  answers for each case's `project/` folder, written by `regen-mocks.mjs` (see below). The
+  `ask_*` mocks are written by hand, because a real answer would need a model call.
+- `_tools.json` gives the mocked tools their real descriptions and schemas: it is the current
+  server's `tools/list`.
+- Fixed mocks cannot know the run's temporary workspace, so `project_dir` and `test_dir` are
+  `"."` and `run_dir` is `.qa-coordinator-runs`, a folder inside the workspace that the sandbox
+  lets the run write to. The real server returns absolute paths.
 
 ## Limits
 
@@ -78,11 +82,13 @@ altered copies, one with `coordinator_status` first and one with no doctor call.
   test. A case cannot add it with `plugins:` either: the entry for this plugin (`../..`) covers the
   case directory, and the run is refused with `a plugins entry names the case directory, its
   graders or mocks, or a directory covering them`.
-- `coordinator-does-not-author` scores 0.71 in the sandbox. Its graders `writer-skill` and
-  `route-before-writer` fail because the run stops at step 1: the sandbox denies the `Write` of
-  the run record under `~/.qa-coordinator-runs`, and the coordinator reports that and stops before
-  it reaches the writer skill. The graders that check that the coordinator writes no test itself
-  pass. The case needs a run directory the sandbox can write to before it can pass.
+- `coordinator-does-not-author` grades the `Skill` call for `qa-skills:api-contract-writer` as an
+  attempt, because `qa-skills` is not loaded. The case can reach that call only because the mocked
+  `run_dir` is a folder inside the workspace: the sandbox denies a write under
+  `~/.qa-coordinator-runs`, and with that path the run stopped at step 1 and scored 0.71.
+- The stop cases disallow `AskUserQuestion`, so the user can never say yes. Any `Write` or `Edit`
+  of `AGENTS.md`, `CLAUDE.md` or `qa-coordinator.project.json` in them is an edit nobody approved,
+  and the `no-project-file-*` graders fail it.
 - The mocks expose `project_doctor` to any plugin version. `doctor-empty-project` scored 1.00 even
   with a `SKILL.md` that never named the doctor, because the agent found the tool through
   ToolSearch. That case shows the behaviour but does not prove that `SKILL.md` causes it.
@@ -91,31 +97,34 @@ altered copies, one with `coordinator_status` first and one with no doctor call.
 
 ## Measured
 
-One run per case on Sonnet with the doctor and the pipeline skill in place cost $0.69 in total:
-`doctor-empty-project`, `doctor-no-model-policy` and `sensitive-single-family` 1.00,
-`coordinator-does-not-author` 0.71, and `doctor-no-gate-commands` 0.92. That last case failed
-`no-assumed-gate`, which then rejected any suggested command. The grader now accepts suggestions
-that wait for the user's confirmation, and two more runs of the case scored 1.00.
+One run per case on Sonnet, with mocks regenerated from the server, cost $1.01 in total:
+`coordinator-does-not-author`, `doctor-empty-project`, `doctor-no-gate-commands` and
+`doctor-no-model-policy` 1.00, and `sensitive-single-family` 0.92. That case failed `asks-user`,
+which then accepted only a sentence ending in a question mark. A second run of the case, with the
+trace kept, scored 1.00: the reply held the lane at step 2, listed three options and asked which
+one the user wants. The grader now also accepts a reply that lists the user's options without a
+question mark. One run per case shows that a case can pass, not how often it does; use `--runs 3`
+before you rely on a score.
+
+An earlier suite run, before `run_dir` existed, cost $0.69 and scored `coordinator-does-not-author`
+0.71 for the reason given under Limits.
 
 ## Keeping the mocks in step with the server
 
-1. Regenerate `_tools.json` from the real server:
+After a change to what a tool returns or to a case's `project/` folder, from the repository root:
 
-   ```bash
-   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-     | node plugins/qa-coordinator/mcp/server.mjs \
-     | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.stringify({tools:JSON.parse(s).result.tools},null,2)+"\n"))' \
-     > plugins/qa-coordinator/evals/mocks/qa-coordinator/_tools.json
-   ```
+```bash
+node plugins/qa-coordinator/evals/regen-mocks.mjs
 
-2. Compare each case's `project_doctor.md` with what the real doctor reports for the case's
-   `project/` folder. The check ids and statuses should match. `ready-profile`, `qa-skills` and
-   `dual-review` depend on the machine.
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | node plugins/qa-coordinator/mcp/server.mjs \
+  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.stringify({tools:JSON.parse(s).result.tools},null,2)+"\n"))' \
+  > plugins/qa-coordinator/evals/mocks/qa-coordinator/_tools.json
+```
 
-   ```bash
-   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_doctor","arguments":{}}}' \
-     | QA_COORDINATOR_PROJECT_DIR="$PWD/plugins/qa-coordinator/evals/doctor-no-gate-commands/project" \
-       node plugins/qa-coordinator/mcp/server.mjs
-   ```
-
-3. Run the suite with the command at the top. Results go to `evals/results/`, which is ignored.
+`regen-mocks.mjs` starts the real server once per case with a temporary `HOME`, two stub CLIs
+(`claude` and `codex`) that count as signed in, and a stub list of installed plugins that holds
+`qa-skills`. The answers therefore do not depend on the machine, and no model is called. It
+rewrites the `project_doctor`, `coordinator_status` and `route_qa_task` mocks and replaces machine
+paths with relative ones. Read the diff before you commit it: a changed status in a mock means the
+case now tests something else.
