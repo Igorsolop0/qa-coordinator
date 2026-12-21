@@ -1,8 +1,12 @@
-# Setup — qa-coordinator v0.2.0
+# Setup: qa-coordinator v0.2.0
 
 ## Prerequisites
 - Node.js 20+ (tested on Node 22 and 24; zero external npm dependencies).
-- Claude Code with `qa-skills@qa-claude-skills` installed.
+- Claude Code with `qa-skills@qa-claude-skills` installed and enabled. The coordinator's writer steps run its `qa-skills:*` skills. This plugin does not declare `qa-skills` as a plugin dependency, because it lives in another marketplace, so install it yourself:
+  ```bash
+  claude plugin marketplace add https://github.com/Igorsolop0/qa-claude-skills
+  claude plugin install qa-skills@qa-claude-skills
+  ```
 - At least one independent reviewer backend: either a **signed-in CLI subscription** (recommended, no API keys needed) or an **API key** / local Ollama.
 
 ## 1. Install the plugin in Claude Code
@@ -16,7 +20,7 @@ claude plugin install qa-coordinator@qa-coordinator-local
 
 The plugin MCP server inherits the parent environment. Do not put API keys in `.mcp.json`. Unset `${VAR}` placeholders are treated as missing.
 
-## 2. Connect providers (Option A: existing subscriptions via CLI — no API keys)
+## 2. Connect providers (Option A: existing subscriptions via CLI, no API keys)
 
 `qa-coordinator` wraps official local CLI binaries in a read-only or plan mode and reuses your existing subscription login:
 
@@ -81,15 +85,24 @@ cp plugins/qa-coordinator/models.example.json ~/.config/qa-coordinator/models.js
 
 Disable a built-in profile with `"enabled": false` or `"backends": []`.
 
-A project may add `qa-coordinator.project.json` to select profile enablement and model IDs only. That file cannot set `command`, `args`, `authProbe`, `base_url`, or `api_key_env`.
+## 5. Prepare the test project
 
-`ask_*` tools write `output_path` only inside `QA_COORDINATOR_RUN_DIR` (default `~/.qa-coordinator-runs`). Image paths must resolve inside the project directory or that run directory.
+The coordinator starts no work until `project_doctor` reports `ok: true`. What the project must provide, with examples, is in [README.md § What the project must provide](./README.md#what-the-project-must-provide). In short:
 
-## 5. Verify readiness & run tests
+- **Project root:** `QA_COORDINATOR_PROJECT_DIR` when set, otherwise the directory the MCP server process started in; never a tool argument. Set it when you start Claude Code outside the project, or when the tests live in another repository:
+  ```bash
+  QA_COORDINATOR_PROJECT_DIR=/path/to/project claude
+  ```
+- **Instruction file:** `AGENTS.md` (or `CLAUDE.md`) in the test folder or the project root, with the sections `Project profile` and `Gate commands` (required), and `Test conventions`, `Skills` and `Boundaries` (recommended). The `qa-skills:pw-project-bootstrap` skill writes it for a new test project.
+- **`qa-coordinator.project.json`** in the project root: `allowed_families` (required: which model families may receive project code), `sensitive_terms` (product words that trigger two reviewers), `test_dir` (the test project's subfolder), and profile enablement and model IDs. That file cannot set `command`, `args`, `authProbe`, `base_url`, or `api_key_env`.
+
+`ask_*` tools write `output_path` only inside `QA_COORDINATOR_RUN_DIR` (default `~/.qa-coordinator-runs`). A `cwd` and image paths must resolve inside the project root or that run directory.
+
+## 6. Verify readiness & run tests
 
 ```bash
 node plugins/qa-coordinator/skills/qa-coordinator/scripts/ask-model.mjs --check
-node --test plugins/qa-coordinator/test/server.test.mjs
+node --test plugins/qa-coordinator/test/*.test.mjs
 ```
 
-In Claude Code, call `coordinator_status` to verify which CLI subscriptions and API providers are ready.
+In Claude Code, call `project_doctor` to see what the project still lacks, and `coordinator_status` to verify which CLI subscriptions and API providers are ready.
