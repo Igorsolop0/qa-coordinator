@@ -366,6 +366,7 @@ export function findBinary(cmd, env = process.env) {
 }
 
 function readJsonFile(path) {
+  if (!statSync(path, { throwIfNoEntry: false })?.isFile()) throw new Error(`${path} is not a regular file`);
   try {
     return JSON.parse(readFileSync(path, "utf8"));
   } catch (err) {

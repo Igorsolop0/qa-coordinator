@@ -579,3 +579,22 @@ test("a leading ~ in QA_COORDINATOR_RUN_DIR, QA_COORDINATOR_PROJECT_DIR and QA_C
     sb.cleanup();
   }
 });
+
+test("a FIFO named like the project file fails every tool with an error instead of blocking the server", async () => {
+  const sb = makeSandbox();
+  mkfifo(join(sb.project, "qa-coordinator.project.json"));
+  const mcp = spawnMcpServer(sb.env);
+  try {
+    for (const name of ["project_doctor", "coordinator_status"]) {
+      const res = await mcp.rpc("tools/call", { name, arguments: {} });
+      const text = res.result.content[0].text;
+      assert.match(text, /qa-coordinator\.project\.json is not a regular file/, `${name}: ${text.slice(0, 300)}`);
+    }
+    const asked = await mcp.ask({});
+    assert.match(asked.error, /qa-coordinator\.project\.json is not a regular file/);
+    assert.deepEqual(sb.backendCalls(), []);
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
+});

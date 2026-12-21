@@ -59,6 +59,7 @@ function isDirectory(path) {
 }
 
 function readText(path) {
+  if (!isFile(path)) return null;
   try {
     return readFileSync(path, "utf8");
   } catch {
@@ -238,7 +239,7 @@ function confineTestDir(value, root) {
 
 function rawTestDir(projectFile, projectDir) {
   try {
-    const value = JSON.parse(readFileSync(confinePath(projectFile, [projectDir]), "utf8"))?.test_dir;
+    const value = JSON.parse(readText(confinePath(projectFile, [projectDir])))?.test_dir;
     return typeof value === "string" && value.trim() && !isAbsolute(value.trim()) ? value.trim() : null;
   } catch {
     return null;
@@ -249,7 +250,7 @@ function qaSkillsState(env) {
   const claudeDir = resolve(envValue(env, "CLAUDE_CONFIG_DIR") || join(envValue(env, "HOME") || homedir(), ".claude"));
   const file = join(claudeDir, "plugins", "installed_plugins.json");
   try {
-    const plugins = JSON.parse(readFileSync(file, "utf8"))?.plugins;
+    const plugins = JSON.parse(readText(file))?.plugins;
     if (!plugins || typeof plugins !== "object" || Array.isArray(plugins)) return { file, installed: null };
     const key = Object.keys(plugins).find((name) => {
       if (name !== "qa-skills" && !name.startsWith("qa-skills@")) return false;
