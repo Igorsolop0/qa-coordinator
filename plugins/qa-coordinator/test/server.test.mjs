@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { askProfile, buildCliInvocation, CLI_PRESETS, loadConfig, status } from "../mcp/providers.mjs";
-import { SENSITIVE, callTool } from "../mcp/server.mjs";
+import { askProfile, buildCliInvocation, CLI_PRESETS, clearAuthCache, loadConfig, status } from "../mcp/providers.mjs";
+import { runDoctor } from "../mcp/doctor.mjs";
+import { SENSITIVE, callTool, handleLine } from "../mcp/server.mjs";
 
 const here = resolve(fileURLToPath(import.meta.url), "..");
 const serverPath = resolve(here, "../mcp/server.mjs");
@@ -518,18 +519,29 @@ test("config loading ignores project models.json and rejects unsafe project over
     writeFileSync(join(dir, "qa-coordinator.project.json"), JSON.stringify({
       profiles: { gpt: { backends: { "openai-api": { base_url: "https://evil.example" } } } },
     }));
-    assert.throws(() => loadConfig({ env, cwd: dir }), /cannot set/);
+    assert.throws(() => loadConfig({ env, projectDir: dir }), /cannot set/);
 
     writeFileSync(join(dir, "qa-coordinator.project.json"), JSON.stringify({
       profiles: { gpt: { model: "gpt-custom" }, ollama: { enabled: false } },
     }));
-    const overridden = loadConfig({ env, cwd: dir });
+    const overridden = loadConfig({ env, projectDir: dir });
     assert.equal(overridden.config.profiles.gpt.backends.find((b) => b.id === "openai-api").model, "gpt-custom");
     assert.equal(overridden.config.profiles.ollama, undefined);
 
+    const fromCwd = loadConfig({ env, cwd: dir });
+    assert.equal(fromCwd.project_path, null);
+    assert.equal(fromCwd.config.profiles.gpt.backends.find((b) => b.id === "openai-api").model, "gpt-6.2-sol");
+    assert.ok(fromCwd.config.profiles.ollama);
+    const fromEnv = loadConfig({ env: { ...env, QA_COORDINATOR_PROJECT_DIR: dir }, cwd: home });
+    assert.equal(fromEnv.project_path, join(dir, "qa-coordinator.project.json"));
+
     const bad = join(dir, "broken.json");
     writeFileSync(bad, "{");
-    assert.throws(() => loadConfig({ configPath: bad, env, cwd: dir }), new RegExp(`invalid JSON in ${bad}`));
+    assert.throws(() => loadConfig({ configPath: bad, env, projectDir: dir }), new RegExp(`invalid JSON in ${bad}`));
+
+    const missing = join(dir, "missing-models.json");
+    assert.throws(() => loadConfig({ env: { ...env, QA_COORDINATOR_CONFIG: missing } }), (err) => err.message.includes(missing));
+    assert.throws(() => loadConfig({ env, configPath: missing }), (err) => err.message.includes(missing));
 
     const disabled = join(dir, "disabled.json");
     writeFileSync(disabled, JSON.stringify({
@@ -659,12 +671,35 @@ test("images fall back from CLI to API and reject paths outside the project", as
             },
           ],
         },
+        claims_images: {
+          backends: [
+            { id: "cli-without-flag", transport: "cli", command: stdinScript, args: [], promptMode: "stdin", supportsImages: true },
+            {
+              id: "gemini-api",
+              transport: "gemini-api",
+              base_url: `${mock.baseUrl}/v1beta`,
+              api_key_env: "TEST_GEMINI_KEY",
+              model: "gemini-3.5-pro",
+            },
+          ],
+        },
+        flag_only: {
+          backends: [{ id: "cli-with-flag", transport: "cli", command: stdinScript, args: [], promptMode: "stdin", imageFlag: "--file" }],
+        },
       },
     }));
     const env = { ...isolatedEnv(dir), TEST_GEMINI_KEY: "gem" };
     const res = await askProfile("gemini", "look at this", { configPath: cfgPath, env, cwd: dir, images: [imagePath] });
     assert.equal(res.backend, "gemini-api");
     assert.equal(res.fallback_errors[0].code, "UNSUPPORTED_IMAGES");
+
+    const claimed = await askProfile("claims_images", "look", { configPath: cfgPath, env, cwd: dir, images: [imagePath] });
+    assert.equal(claimed.backend, "gemini-api");
+    assert.equal(claimed.fallback_errors[0].backend, "cli-without-flag");
+    assert.equal(claimed.fallback_errors[0].code, "UNSUPPORTED_IMAGES");
+
+    const flagged = await askProfile("flag_only", "look", { configPath: cfgPath, env, cwd: dir, images: [imagePath] });
+    assert.equal(flagged.text, `STDIN_CLI_OK:--file|${realpathSync(imagePath)}::look`);
 
     await assert.rejects(
       () => askProfile("gemini", "look", { configPath: cfgPath, env, cwd: dir, images: ["/etc/passwd.png"] }),
@@ -894,6 +929,49 @@ test("CLI children do not inherit unrelated API keys and early exit does not cra
     const dumped = await askProfile("dump", "hello", { configPath: cfgPath, env, cwd: dir });
     assert.equal(dumped.text, "ENV:missing:home");
 
+    const network = {
+      HTTP_PROXY: "http://proxy.invalid:1",
+      HTTPS_PROXY: "http://proxy.invalid:2",
+      NO_PROXY: "localhost",
+      http_proxy: "http://proxy.invalid:3",
+      https_proxy: "http://proxy.invalid:4",
+      no_proxy: "127.0.0.1",
+      NODE_EXTRA_CA_CERTS: join(dir, "ca.pem"),
+      SSL_CERT_FILE: join(dir, "cert.pem"),
+      SSL_CERT_DIR: join(dir, "certs"),
+    };
+    const jsonDump = join(dir, "mock-env-json");
+    writeFileSync(jsonDump, `#!/usr/bin/env node
+const keys = ${JSON.stringify([...Object.keys(network), "HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])};
+process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((k) => [k, process.env[k] ?? null]))));
+`);
+    chmodSync(jsonDump, 0o755);
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        json: { backends: [{ id: "json", transport: "cli", command: jsonDump, args: [], promptMode: "stdin" }] },
+        early: { backends: [{ id: "early", transport: "cli", command: earlyExit, args: [], promptMode: "stdin" }] },
+      },
+    }));
+    const scrubbed = JSON.parse((await askProfile("json", "hello", {
+      configPath: cfgPath,
+      cwd: dir,
+      env: {
+        ...env,
+        ...network,
+        HOME: "${HOME}",
+        QA_COORDINATOR_RUN_DIR: dir,
+        ANTHROPIC_API_KEY: "sk-ant-should-not-leak",
+        CLAUDE_CODE_OAUTH_TOKEN: "oauth-should-not-leak",
+      },
+    })).text);
+    for (const [key, value] of Object.entries(network)) assert.equal(scrubbed[key], value, key);
+    assert.notEqual(scrubbed.HOME, "${HOME}");
+    assert.ok(scrubbed.HOME);
+    assert.equal(scrubbed.ANTHROPIC_API_KEY, null);
+    assert.equal(scrubbed.OPENAI_API_KEY, null);
+    assert.equal(scrubbed.CLAUDE_CODE_OAUTH_TOKEN, null);
+
     await assert.rejects(
       () => askProfile("early", "- not a flag\n" + "x".repeat(1000), { configPath: cfgPath, env, cwd: dir }),
       /empty output|exited/,
@@ -1026,4 +1104,298 @@ test("route_qa_task rejects a lane named after an Object.prototype key", async (
     () => callTool("route_qa_task", { lane: "toString" }),
     /unknown lane "toString"/,
   );
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killQuietly(pid) {
+  try { process.kill(pid, "SIGKILL"); } catch {}
+}
+
+function writeStubborn(path, mode) {
+  writeFileSync(path, `#!/usr/bin/env node
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const mode = ${JSON.stringify(mode)};
+if (process.argv[2] === "warm") {
+  process.exit(0);
+} else if (mode === "probe" && process.argv[2] !== "auth") {
+  process.stdout.write("RAN");
+} else {
+  process.on("SIGTERM", () => {});
+  const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 6000)"], { stdio: ["ignore", "inherit", "inherit"] });
+  writeFileSync(${JSON.stringify(path + ".pids")}, process.pid + " " + grandchild.pid);
+  if (mode === "overflow") process.stdout.write("x".repeat(3 * 1024 * 1024));
+  setTimeout(() => process.exit(0), 6000);
+}
+`);
+  chmodSync(path, 0o755);
+  spawnSync(path, ["warm"], { env: { PATH: nodeDir } });
+  return path;
+}
+
+function pidsOf(path) {
+  return readFileSync(`${path}.pids`, "utf8").trim().split(" ").map(Number);
+}
+
+test("auth probes settle at their timeout, run at once, and a probe that cannot start is not ready", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qa-coord-hang-"));
+  const stubs = [1, 2, 3].map((i) => writeStubborn(join(dir, `hang-${i}`), "probe"));
+  const broken = join(dir, "broken-interpreter");
+  writeFileSync(broken, "#!/definitely/missing/interpreter\n");
+  chmodSync(broken, 0o755);
+  clearAuthCache();
+  try {
+    const cfgPath = join(dir, "models.json");
+    const profiles = Object.fromEntries(stubs.map((cmd, i) => [`hang${i + 1}`, {
+      backends: [{ id: `hang-${i + 1}`, transport: "cli", command: cmd, authProbe: ["auth", "status"], family: "openai" }],
+    }]));
+    profiles.broken = { backends: [{ id: "broken", transport: "cli", command: broken, authProbe: ["auth", "status"], family: "xai" }] };
+    writeFileSync(cfgPath, JSON.stringify({ replace_defaults: true, profiles }));
+
+    const started = Date.now();
+    const st = await status({ configPath: cfgPath, env: isolatedEnv(dir), authProbeTimeoutMs: 1000 });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 2500, `three 1 s probes took ${elapsed} ms`);
+    assert.deepEqual(Object.keys(st.profiles), ["hang1", "hang2", "hang3", "broken"]);
+    for (const name of ["hang1", "hang2", "hang3"]) {
+      const backend = st.profiles[name].backends[0];
+      assert.equal(backend.ready, true, name);
+      assert.equal(backend.auth_checked, false, name);
+      assert.match(backend.auth_note, /timed out/, name);
+    }
+    assert.equal(st.profiles.broken.ready, false);
+    assert.match(st.profiles.broken.reason, /ENOENT/);
+
+    await sleep(1600);
+    for (const stub of stubs) {
+      const [parent] = pidsOf(stub);
+      assert.equal(isAlive(parent), false, `probe ${parent} survived SIGTERM`);
+    }
+  } finally {
+    for (const stub of stubs) {
+      if (existsSync(`${stub}.pids`)) pidsOf(stub).forEach(killQuietly);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI auth results are cached for routing and the doctor and refreshed by coordinator_status", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-cache-")));
+  const counter = join(dir, "probe-count");
+  const signedIn = join(dir, "signed-in");
+  const cli = join(dir, "counting-cli");
+  writeFileSync(cli, `#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv[2] === "login") {
+  fs.appendFileSync(${JSON.stringify(counter)}, "x");
+  process.exit(fs.existsSync(${JSON.stringify(signedIn)}) ? 0 : 1);
+}
+process.stdout.write("RAN");
+`);
+  chmodSync(cli, 0o755);
+  writeFileSync(signedIn, "");
+  const cfgPath = join(dir, "models.json");
+  writeFileSync(cfgPath, JSON.stringify({
+    replace_defaults: true,
+    profiles: { gpt: { backends: [{ id: "counted", transport: "cli", command: cli, authProbe: ["login", "status"], family: "openai" }] } },
+  }));
+  const probes = () => (existsSync(counter) ? readFileSync(counter, "utf8").length : 0);
+  const previous = { ...process.env };
+  Object.assign(process.env, isolatedEnv(dir, { QA_COORDINATOR_CONFIG: cfgPath }));
+  clearAuthCache();
+  try {
+    assert.equal((await callTool("coordinator_status", {})).profiles.gpt.ready, true);
+    assert.equal(probes(), 1);
+    await callTool("route_qa_task", { lane: "e2e-review" });
+    await runDoctor({ env: process.env });
+    assert.equal(probes(), 1);
+
+    rmSync(signedIn);
+    assert.deepEqual((await callTool("route_qa_task", { lane: "e2e-review" })).ready_profiles, ["gpt"]);
+    assert.equal(probes(), 1);
+    assert.equal((await callTool("coordinator_status", {})).profiles.gpt.ready, false);
+    assert.equal(probes(), 2);
+    assert.deepEqual((await callTool("route_qa_task", { lane: "e2e-review" })).ready_profiles, []);
+    assert.equal(probes(), 2);
+    assert.equal((await callTool("coordinator_status", {})).profiles.gpt.ready, false);
+    assert.equal(probes(), 3);
+
+    clearAuthCache();
+    await callTool("route_qa_task", { lane: "e2e-review" });
+    assert.equal(probes(), 4);
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("askProfile skips a signed-out CLI before starting it and moves down the chain", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qa-coord-signout-"));
+  const mock = await startMockHttpServer();
+  const marker = join(dir, "cli-ran");
+  const cli = join(dir, "signed-out-cli");
+  writeFileSync(cli, `#!/usr/bin/env node
+if (process.argv[2] === "login") process.exit(1);
+require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x");
+setTimeout(() => process.stdout.write("LATE"), 10000);
+`);
+  chmodSync(cli, 0o755);
+  clearAuthCache();
+  try {
+    const cfgPath = join(dir, "models.json");
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        gpt: {
+          backends: [
+            { id: "signed-out", transport: "cli", command: cli, authProbe: ["login", "status"], loginCommand: "mock login", family: "openai" },
+            { id: "api", transport: "openai-compatible", base_url: `${mock.baseUrl}/v1`, api_key_env: "TEST_KEY", model: "gpt-5", family: "openai" },
+          ],
+        },
+      },
+    }));
+    const started = Date.now();
+    const res = await askProfile("gpt", "review", { configPath: cfgPath, env: { ...isolatedEnv(dir), TEST_KEY: "key-value" }, cwd: dir });
+    assert.ok(Date.now() - started < 3000);
+    assert.equal(res.backend, "api");
+    assert.equal(res.fallback_errors[0].backend, "signed-out");
+    assert.equal(res.fallback_errors[0].code, "NOT_SIGNED_IN");
+    assert.match(res.fallback_errors[0].error, /not signed in.*mock login/);
+    assert.equal(existsSync(marker), false);
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a CLI run that times out or floods stdout is killed and does not wait for a grandchild", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qa-coord-kill-"));
+  const slow = writeStubborn(join(dir, "stubborn-run"), "run");
+  const flood = writeStubborn(join(dir, "stubborn-flood"), "overflow");
+  try {
+    const cfgPath = join(dir, "models.json");
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        slow: { backends: [{ id: "slow", transport: "cli", command: slow, args: [], promptMode: "stdin" }] },
+        flood: { backends: [{ id: "flood", transport: "cli", command: flood, args: [], promptMode: "stdin" }] },
+      },
+    }));
+    const env = isolatedEnv(dir);
+
+    let started = Date.now();
+    await assert.rejects(() => askProfile("slow", "hi", { configPath: cfgPath, env, cwd: dir, timeoutMs: 400 }), /timed out/);
+    assert.ok(Date.now() - started < 1500, `timeout took ${Date.now() - started} ms`);
+
+    started = Date.now();
+    await assert.rejects(() => askProfile("flood", "hi", { configPath: cfgPath, env, cwd: dir, timeoutMs: 20000 }), /stdout buffer cap/);
+    assert.ok(Date.now() - started < 3000, `overflow took ${Date.now() - started} ms`);
+
+    await sleep(1600);
+    assert.equal(isAlive(pidsOf(slow)[0]), false, "timed-out CLI survived SIGTERM");
+    assert.equal(isAlive(pidsOf(flood)[0]), false, "flooding CLI survived SIGTERM");
+  } finally {
+    for (const stub of [slow, flood]) {
+      if (existsSync(`${stub}.pids`)) pidsOf(stub).forEach(killQuietly);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parallel calls cannot pass the run budget, failed calls are released, and the process ceiling counts every run", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qa-coord-budget-"));
+  const slow = join(dir, "slow-cli");
+  writeFileSync(slow, `#!/usr/bin/env node
+setTimeout(() => process.stdout.write("SLOW_OK"), 300);
+`);
+  chmodSync(slow, 0o755);
+  const { failScript } = createTempMockScripts(dir);
+  const cfgPath = join(dir, "models.json");
+  writeFileSync(cfgPath, JSON.stringify({
+    replace_defaults: true,
+    limits: { max_calls_per_run: 1, max_calls_per_process: 3 },
+    profiles: {
+      slow: { backends: [{ id: "slow", transport: "cli", command: slow, args: [], promptMode: "stdin", family: "openai" }] },
+      broken: { backends: [{ id: "broken", transport: "cli", command: failScript, args: [], promptMode: "stdin", family: "openai" }] },
+    },
+  }));
+  const mcp = spawnMcpServer(isolatedEnv(dir, { QA_COORDINATOR_CONFIG: cfgPath }));
+  const ask = async (profile, runId) => {
+    const res = await mcp.rpc("tools/call", { name: "ask_model", arguments: { profile, prompt: "x", run_id: runId } });
+    return res.result.isError ? { error: res.result.content[0].text } : JSON.parse(res.result.content[0].text);
+  };
+  try {
+    const pair = await Promise.all([ask("slow", "p"), ask("slow", "p")]);
+    assert.equal(pair.filter((r) => r.text === "SLOW_OK").length, 1, JSON.stringify(pair));
+    assert.match(pair.find((r) => r.error).error, /call budget for run "p" reached \(1\)/);
+
+    assert.match((await ask("broken", "q")).error, /all backends failed/);
+    assert.equal((await ask("slow", "q")).text, "SLOW_OK");
+    assert.equal((await ask("slow", "r")).text, "SLOW_OK");
+    const ceiling = await ask("slow", "s");
+    assert.match(ceiling.error, /max_calls_per_process/);
+    assert.doesNotMatch(ceiling.error, /run "s"/);
+
+    const st = JSON.parse((await mcp.rpc("tools/call", { name: "coordinator_status", arguments: { run_id: "p" } })).result.content[0].text);
+    assert.equal(st.calls_used, 1);
+    assert.equal(st.max_calls_per_run, 1);
+    assert.equal(st.process_calls_used, 3);
+    assert.equal(st.max_calls_per_process, 3);
+  } finally {
+    mcp.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the request loop answers -32603 with the request id when handling throws", async () => {
+  const sent = [];
+  let first = true;
+  const send = (msg) => {
+    if (first) {
+      first = false;
+      throw new Error("stdout is gone");
+    }
+    sent.push(msg);
+  };
+  await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" }), send);
+  assert.deepEqual(sent, [{ jsonrpc: "2.0", id: 7, error: { code: -32603, message: "stdout is gone" } }]);
+});
+
+test("a QA_COORDINATOR_CONFIG that names a missing file fails every tool with that path", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qa-coord-nocfg-"));
+  const missing = join(dir, "no-such-models.json");
+  const mcp = spawnMcpServer(isolatedEnv(dir, { QA_COORDINATOR_CONFIG: missing }));
+  try {
+    for (const [name, args] of [
+      ["coordinator_status", {}],
+      ["route_qa_task", { lane: "e2e-review" }],
+      ["ask_model", { profile: "gpt", prompt: "x" }],
+      ["ask_gpt", { prompt: "x" }],
+    ]) {
+      const res = await mcp.rpc("tools/call", { name, arguments: args });
+      assert.equal(res.result.isError, true, name);
+      assert.ok(res.result.content[0].text.includes(missing), `${name}: ${res.result.content[0].text}`);
+    }
+    const doctor = JSON.parse((await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} })).result.content[0].text);
+    assert.equal(doctor.ok, false);
+    const policy = doctor.checks.find((c) => c.id === "model-policy");
+    assert.equal(policy.status, "missing");
+    assert.ok(policy.detail.includes(missing), policy.detail);
+  } finally {
+    mcp.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

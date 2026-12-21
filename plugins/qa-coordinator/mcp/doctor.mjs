@@ -1,6 +1,6 @@
 // Read-only project readiness check behind the project_doctor tool.
 
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -106,11 +106,9 @@ function titleMatches(title, target) {
     .replace(/[*_`]/g, "")
     .replace(/^\d+(?:\.\d+)*[.)]?\s+/, "")
     .replace(/\s+/g, " ")
-    .replace(/[\s:.]+$/, "")
+    .replace(/[\s\p{P}]+$/u, "")
     .trim();
-  const wanted = target.toLowerCase();
-  if (normalized === wanted) return true;
-  return normalized.startsWith(wanted) && !/[\p{L}\p{N}]/u.test(normalized.slice(wanted.length, wanted.length + 1));
+  return normalized === target.toLowerCase();
 }
 
 function findSections(entries, target) {
@@ -146,30 +144,52 @@ function importsOf(text, fromFile, root) {
   return found;
 }
 
+// The real path of an instruction file inside the project root, or null. A file whose link leaves
+// the root is listed in outside.
+function confinedFile(path, root, outside) {
+  try {
+    lstatSync(path);
+  } catch {
+    return null;
+  }
+  try {
+    const real = confinePath(path, [root]);
+    return isFile(real) ? real : null;
+  } catch {
+    outside.push(path);
+    return null;
+  }
+}
+
 function instructionSources(testDir, projectDir) {
-  const hasInstructions = (dir) => isFile(join(dir, "AGENTS.md")) || isFile(join(dir, "CLAUDE.md"));
-  const dir = hasInstructions(testDir) ? testDir : hasInstructions(projectDir) ? projectDir : null;
-  if (!dir) return [];
+  const outside = [];
+  const files = (dir) => ({
+    agents: confinedFile(join(dir, "AGENTS.md"), projectDir, outside),
+    claude: confinedFile(join(dir, "CLAUDE.md"), projectDir, outside),
+  });
+  const inTest = files(testDir);
+  const inRoot = testDir === projectDir ? inTest : files(projectDir);
+  const [dir, found] = inTest.agents || inTest.claude ? [testDir, inTest] : inRoot.agents || inRoot.claude ? [projectDir, inRoot] : [null, null];
   const sources = [];
+  if (!dir) return { sources, outside: [...new Set(outside)] };
   const seen = new Set();
-  const add = (path) => {
-    const real = realOrResolved(path);
+  const add = (path, real) => {
     if (seen.has(real)) return null;
     seen.add(real);
-    const text = readText(path) ?? "";
+    const text = readText(real) ?? "";
     const source = { path, text, entries: scanMarkdown(text) };
     sources.push(source);
     return source;
   };
-  if (isFile(join(dir, "AGENTS.md"))) add(join(dir, "AGENTS.md"));
+  if (found.agents) add(join(dir, "AGENTS.md"), found.agents);
   const claudePath = join(dir, "CLAUDE.md");
-  if (isFile(claudePath)) {
-    const claude = add(claudePath);
+  if (found.claude) {
+    const claude = add(claudePath, found.claude);
     if (claude) {
-      for (const imported of importsOf(claude.text, claudePath, projectDir)) add(imported);
+      for (const imported of importsOf(claude.text, claudePath, projectDir)) add(imported, realOrResolved(imported));
     }
   }
-  return sources;
+  return { sources, outside: [...new Set(outside)] };
 }
 
 function confineTestDir(value, root) {
@@ -180,9 +200,9 @@ function confineTestDir(value, root) {
   }
 }
 
-function rawTestDir(projectFile) {
+function rawTestDir(projectFile, projectDir) {
   try {
-    const value = JSON.parse(readFileSync(projectFile, "utf8"))?.test_dir;
+    const value = JSON.parse(readFileSync(confinePath(projectFile, [projectDir]), "utf8"))?.test_dir;
     return typeof value === "string" && value.trim() && !isAbsolute(value.trim()) ? value.trim() : null;
   } catch {
     return null;
@@ -215,7 +235,7 @@ export async function runDoctor(options = {}) {
   if (options.testDir !== undefined && options.testDir !== null && typeof options.testDir !== "string") {
     throw new Error("test_dir must be a string");
   }
-  const projectDir = realOrResolved(options.projectDir || projectDirectory(env, options.cwd));
+  const projectDir = realOrResolved(options.projectDir || projectDirectory(env));
   const projectFile = join(projectDir, PROJECT_OVERRIDE_NAME);
   const projectFileExists = isFile(projectFile);
 
@@ -232,7 +252,7 @@ export async function runDoctor(options = {}) {
   if (requested) {
     testDir = confineTestDir(requested, projectDir);
   } else {
-    const fromFile = policy ? policy.test_dir : rawTestDir(projectFile);
+    const fromFile = policy ? policy.test_dir : rawTestDir(projectFile, projectDir);
     if (fromFile) {
       try {
         testDir = confineTestDir(fromFile, projectDir);
@@ -246,7 +266,7 @@ export async function runDoctor(options = {}) {
   let statusError = configError;
   if (!configError) {
     try {
-      st = await status({ env, configPath: options.configPath, projectDir, checkAuth: options.checkAuth });
+      st = await status({ env, configPath: options.configPath, projectDir, checkAuth: options.checkAuth, authCache: true });
     } catch (err) {
       statusError = err.message;
     }
@@ -254,29 +274,32 @@ export async function runDoctor(options = {}) {
   const profiles = st ? Object.entries(st.profiles) : [];
   const ready = profiles.filter(([, profile]) => profile.ready);
   const readyFamilies = [...new Set(ready.map(([, profile]) => profile.family).filter(Boolean))];
+  const readyOperators = ready
+    .map(([, profile]) => profile.backends.find((backend) => backend.id === profile.active_backend)?.operator)
+    .filter(Boolean);
   const blockedFamilies = [...new Set(profiles.flatMap(([, profile]) => profile.backends
     .filter((backend) => backend.family_allowed === false && backend.ready_if_allowed)
-    .map((backend) => backend.family))
-    .filter(Boolean))];
+    .flatMap((backend) => backend.missing_families || [])))];
   const familyless = profiles
     .filter(([, profile]) => profile.backends.some((backend) => backend.family_allowed === false && backend.ready_if_allowed && !backend.family))
     .map(([name]) => name);
-  const suggestedFamilies = [...new Set([...readyFamilies, ...blockedFamilies])].sort();
+  const suggestedFamilies = [...new Set([...readyFamilies, ...readyOperators, ...blockedFamilies])].sort();
 
   const checks = {};
-  const sources = instructionSources(testDir, projectDir);
+  const { sources, outside } = instructionSources(testDir, projectDir);
+  const outsideNote = outside.length ? `; ${outside.join(", ")} points outside the project root and does not count` : "";
   const instructionFile = sources[0]?.path || null;
   const targetFile = instructionFile || join(testDir, "AGENTS.md");
   const sourceList = sources.map((source) => source.path).join(", ");
 
   checks.instructions = sources.length
-    ? check("instructions", "Instruction file", "required", "ok", `found ${sourceList}`)
+    ? check("instructions", "Instruction file", "required", "ok", `found ${sourceList}${outsideNote}`)
     : check(
       "instructions",
       "Instruction file",
       "required",
       "missing",
-      `no AGENTS.md or CLAUDE.md in ${testDir}${testDir === projectDir ? "" : ` or ${projectDir}`}`,
+      `no AGENTS.md or CLAUDE.md in ${testDir}${testDir === projectDir ? "" : ` or ${projectDir}`}${outsideNote}`,
       `run the qa-skills:pw-project-bootstrap skill, or write AGENTS.md in ${testDir} with the sections Project profile, Gate commands, Test conventions, Skills, Boundaries`,
     );
 
@@ -331,7 +354,7 @@ export async function runDoctor(options = {}) {
   if (statusError) {
     checks["ready-profile"] = check("ready-profile", "Ready model profile", "required", "missing", `configuration failed to load: ${statusError}`, "fix the configuration error, then run project_doctor again");
   } else if (ready.length) {
-    checks["ready-profile"] = check("ready-profile", "Ready model profile", "required", "ok", `ready: ${ready.map(([name, profile]) => `${name} (${profile.family})`).join(", ")}`);
+    checks["ready-profile"] = check("ready-profile", "Ready model profile", "required", "ok", `ready: ${ready.map(([name, profile]) => `${name} (${profile.family || "unknown family"})`).join(", ")}`);
   } else if (blockedFamilies.length || familyless.length) {
     const details = [];
     const fixes = [];

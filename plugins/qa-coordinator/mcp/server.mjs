@@ -87,29 +87,32 @@ function isSensitive(text, projectTerms = []) {
 }
 
 const callsByRun = new Map();
+let processCalls = 0;
 
 function runKey(args = {}) {
   return typeof args.run_id === "string" && args.run_id.trim() ? args.run_id.trim() : "default";
 }
 
-function maxCalls() {
-  return loadConfig().config?.limits?.max_calls_per_run ?? 20;
+function callLimits() {
+  const limits = loadConfig().config?.limits || {};
+  return { perRun: limits.max_calls_per_run ?? 20, perProcess: limits.max_calls_per_process ?? 100 };
 }
 
 function callsUsed(runId) {
   return callsByRun.get(runId) || 0;
 }
 
-function orderedReady(preferred, profilesMap, excludeNames, excludeFamilies) {
+// A profile is eligible for review or a bias read when it is ready, has a known family, and is
+// neither excluded by name nor of an excluded family.
+function orderedEligible(preferred, profilesMap, excludeNames, excludeFamilies) {
   const names = [];
   const seen = new Set();
   for (const name of [...preferred, ...Object.keys(profilesMap)]) {
-    if (seen.has(name)) continue;
+    if (seen.has(name) || !Object.hasOwn(profilesMap, name)) continue;
     seen.add(name);
     const profile = profilesMap[name];
-    if (!profile?.ready) continue;
-    if (excludeNames.has(name)) continue;
-    if (profile.family && excludeFamilies.has(profile.family)) continue;
+    if (!profile.ready || !profile.family) continue;
+    if (excludeNames.has(name) || excludeFamilies.has(profile.family)) continue;
     names.push(name);
   }
   return names;
@@ -119,13 +122,21 @@ function pickDistinctFamilies(candidates, profilesMap, count, excludeFamilies) {
   const picked = [];
   const usedFamilies = new Set(excludeFamilies);
   for (const name of candidates) {
-    const family = profilesMap[name]?.family;
-    if (!family || usedFamilies.has(family)) continue;
+    const family = profilesMap[name].family;
+    if (usedFamilies.has(family)) continue;
     picked.push(name);
     usedFamilies.add(family);
     if (picked.length >= count) break;
   }
   return picked;
+}
+
+function unknownFamilyReason(name, profile) {
+  const active = profile.backends.find((b) => b.id === profile.active_backend);
+  if (active?.gateway) {
+    return `model family unknown: "${name}" runs through the gateway backend "${active.id}" with no recognised model id, so it cannot be shown to differ from the author; give it a model id whose vendor is recognised, or set "gateway": false and "family" on that backend in models.json`;
+  }
+  return `model family unknown, so "${name}" cannot be shown to differ from the author; set "family" on profile "${name}" in models.json, or a "model" there whose vendor is recognised`;
 }
 
 const tools = [
@@ -240,6 +251,8 @@ function saveOutput(outputPath, text) {
   return writeRunOutput(outputPath, text, process.env);
 }
 
+// The budget is checked and reserved before the first await, so parallel calls cannot pass it,
+// and a failed call gives its slot back.
 async function handleAsk(profile, args) {
   if (typeof args.prompt !== "string" || !args.prompt.trim()) {
     throw new Error("prompt is required");
@@ -249,17 +262,29 @@ async function handleAsk(profile, args) {
     ? resolveRunOutputPath(args.output_path, process.env)
     : null;
   const runId = runKey(args);
-  if (callsUsed(runId) >= maxCalls()) {
-    throw new Error(`call budget for run "${runId}" reached (${maxCalls()}); ask the user before continuing`);
+  const { perRun, perProcess } = callLimits();
+  if (processCalls >= perProcess) {
+    throw new Error(`call ceiling of this server process reached (${perProcess} model calls, limits.max_calls_per_process); ask the user before continuing`);
   }
-  const r = await askProfile(profile, args.prompt, {
-    system: args.system,
-    model: args.model,
-    timeoutMs: args.timeout_ms,
-    cwd,
-    images: args.images || [],
-  });
+  if (callsUsed(runId) >= perRun) {
+    throw new Error(`call budget for run "${runId}" reached (${perRun}); ask the user before continuing`);
+  }
+  processCalls += 1;
   callsByRun.set(runId, callsUsed(runId) + 1);
+  let r;
+  try {
+    r = await askProfile(profile, args.prompt, {
+      system: args.system,
+      model: args.model,
+      timeoutMs: args.timeout_ms,
+      cwd,
+      images: args.images || [],
+    });
+  } catch (err) {
+    processCalls -= 1;
+    callsByRun.set(runId, callsUsed(runId) - 1);
+    throw err;
+  }
   let savedTo = null;
   if (outputPath) {
     savedTo = saveOutput(outputPath, r.text);
@@ -285,12 +310,15 @@ export async function callTool(name, args = {}) {
   if (name === "coordinator_status") {
     const st = await status();
     const runId = runKey(args);
+    const { perRun, perProcess } = callLimits();
     return {
       version: VERSION,
       ...st,
       ready_profiles: Object.entries(st.profiles).filter(([, p]) => p.ready).map(([k]) => k),
       calls_used: callsUsed(runId),
-      max_calls_per_run: maxCalls(),
+      max_calls_per_run: perRun,
+      process_calls_used: processCalls,
+      max_calls_per_process: perProcess,
       run_id: runId,
     };
   }
@@ -307,7 +335,7 @@ export async function callTool(name, args = {}) {
       throw new Error(`unknown lane "${requested}"; use one of ${Object.keys(LANES).join(", ")}`);
     }
     const lane = LANES[laneKey];
-    const st = await status();
+    const st = await status({ authCache: true });
     const inferred = isSensitive(String(args.description || ""), st.policy?.sensitive_terms || []);
     const sensitive = typeof args.sensitive === "boolean" ? args.sensitive : inferred;
 
@@ -331,28 +359,36 @@ export async function callTool(name, args = {}) {
       excludeFamilies.add(st.profiles[authorProfile].family);
     }
 
-    const reviewPool = orderedReady(lane.review_candidates, st.profiles, excludeNames, excludeFamilies);
-    const reviewers = sensitive
-      ? pickDistinctFamilies(reviewPool, st.profiles, 2, excludeFamilies)
-      : reviewPool.slice(0, 1);
+    const hasReview = lane.review_candidates.length > 0;
+    const reviewPool = hasReview ? orderedEligible(lane.review_candidates, st.profiles, excludeNames, excludeFamilies) : [];
+    const reviewers = !hasReview
+      ? []
+      : sensitive
+        ? pickDistinctFamilies(reviewPool, st.profiles, 2, excludeFamilies)
+        : reviewPool.slice(0, 1);
 
-    const biasExcludeNames = new Set(excludeNames);
-    const biasExcludeFamilies = new Set(excludeFamilies);
-    for (const reviewer of reviewers) {
-      biasExcludeNames.add(reviewer);
-      if (st.profiles[reviewer]?.family) biasExcludeFamilies.add(st.profiles[reviewer].family);
+    const reviewerFamilies = new Set(reviewers.map((reviewer) => st.profiles[reviewer].family));
+    const biasPool = orderedEligible(lane.bias_candidates, st.profiles, new Set([...excludeNames, ...reviewers]), excludeFamilies);
+    let biasReader = biasPool.find((candidate) => !reviewerFamilies.has(st.profiles[candidate].family)) || null;
+    let biasReaderNote = null;
+    if (!biasReader && biasPool.length > 0) {
+      biasReader = biasPool[0];
+      const family = st.profiles[biasReader].family;
+      const shared = reviewers.find((reviewer) => st.profiles[reviewer].family === family);
+      biasReaderNote = `bias reader "${biasReader}" shares the family "${family}" with reviewer "${shared}", because no ready profile of another family is left`;
+    } else if (!biasReader) {
+      biasReaderNote = "no ready profile of a known family is left outside the author's family and the reviewers";
     }
-    const biasPool = orderedReady(lane.bias_candidates, st.profiles, biasExcludeNames, new Set());
-    const biasReader = biasPool.find((candidate) => {
-      const family = st.profiles[candidate]?.family;
-      return !family || !biasExcludeFamilies.has(family);
-    }) || biasPool[0] || null;
+
+    const skipped = Object.entries(st.profiles)
+      .filter(([name, profile]) => profile.ready && !profile.family && name !== author && name !== authorProfile)
+      .map(([name, profile]) => ({ profile: name, reason: unknownFamilyReason(name, profile) }));
 
     const readyProfiles = Object.entries(st.profiles).filter(([, p]) => p.ready).map(([k]) => k);
-    const dualReviewPossible = !sensitive || reviewers.length >= 2;
-    const reason = sensitive && reviewers.length < 2
-      ? `dual review needs two ready model families distinct from the author; found ${reviewers.length}`
-      : null;
+    const dualReviewPossible = !sensitive || !hasReview || reviewers.length >= 2;
+    const reason = dualReviewPossible
+      ? null
+      : `dual review needs two ready model families distinct from the author; found ${reviewers.length}${skipped.length ? `; ${skipped.length} ready profile(s) of an unknown family were skipped, see skipped` : ""}`;
 
     return {
       lane: laneKey,
@@ -369,13 +405,17 @@ export async function callTool(name, args = {}) {
         reviewers,
         bias_reader: biasReader,
       },
+      bias_reader_note: biasReaderNote,
+      skipped,
       ready_profiles: readyProfiles,
       scoring: {
         formula: "frequency (1-10) * severity (1-10)",
         blocking_threshold: 15,
         sensitive_override: "Money, auth, permissions, or privacy findings with severity >= 8 always block.",
       },
-      note: sensitive
+      note: !hasReview
+        ? "This lane has no review step: send the work to the bias reader only."
+        : sensitive
         ? (dualReviewPossible
           ? "Sensitive area detected: run the two independent reviewers on different model families, both separate from the author."
           : reason)
@@ -408,52 +448,59 @@ function isMainModule() {
   }
 }
 
+export async function handleLine(line, send) {
+  if (!line.trim()) return;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch {
+    return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
+  }
+  let id = null;
+  try {
+    if (!isPlainObject(req)) {
+      return send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
+    }
+    const { method, params } = req;
+    if (req.id === undefined) return;
+    id = req.id;
+    if (method === "initialize") {
+      const requested = params?.protocolVersion;
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+        ? requested
+        : DEFAULT_PROTOCOL_VERSION;
+      return send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: "qa-coordinator", version: VERSION },
+        },
+      });
+    }
+    if (method === "ping") return send({ jsonrpc: "2.0", id, result: {} });
+    if (method === "tools/list") return send({ jsonrpc: "2.0", id, result: { tools } });
+    if (method === "tools/call") {
+      let out;
+      try {
+        out = await callTool(params?.name, params?.arguments || {});
+      } catch (e) {
+        return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `error: ${e?.message ?? String(e)}` }], isError: true } });
+      }
+      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] } });
+    }
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
+  } catch (e) {
+    send({ jsonrpc: "2.0", id, error: { code: -32603, message: e?.message ?? String(e) } });
+  }
+}
+
 if (isMainModule()) {
   const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
   const rl = createInterface({ input: process.stdin });
-  rl.on("line", async (line) => {
-    if (!line.trim()) return;
-    let req;
-    try {
-      req = JSON.parse(line);
-    } catch {
-      return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
-    }
-    try {
-      if (!isPlainObject(req)) {
-        return send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
-      }
-      const { id, method, params } = req;
-      if (id === undefined) return;
-      if (method === "initialize") {
-        const requested = params?.protocolVersion;
-        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
-          ? requested
-          : DEFAULT_PROTOCOL_VERSION;
-        return send({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            protocolVersion,
-            capabilities: { tools: {} },
-            serverInfo: { name: "qa-coordinator", version: VERSION },
-          },
-        });
-      }
-      if (method === "ping") return send({ jsonrpc: "2.0", id, result: {} });
-      if (method === "tools/list") return send({ jsonrpc: "2.0", id, result: { tools } });
-      if (method === "tools/call") {
-        try {
-          const out = await callTool(params?.name, params?.arguments || {});
-          return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] } });
-        } catch (e) {
-          return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `error: ${e.message}` }], isError: true } });
-        }
-      }
-      send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
-    } catch (e) {
-      send({ jsonrpc: "2.0", id, error: { code: -32603, message: e.message } });
-    }
+  rl.on("line", (line) => {
+    handleLine(line, send).catch((err) => process.stderr.write(`qa-coordinator: ${err?.message ?? String(err)}\n`));
   });
 }
 

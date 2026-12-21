@@ -615,3 +615,60 @@ test("project_doctor runs through the stdio server", async () => {
     box.cleanup();
   }
 });
+
+test("instruction and project files that link outside the project root do not count", async () => {
+  const box = sandbox();
+  try {
+    const outsideAgents = join(box.root, "outside-AGENTS.md");
+    writeFileSync(outsideAgents, COMPLETE_AGENTS);
+    symlinkSync(outsideAgents, join(box.project, "AGENTS.md"));
+    const outsidePolicy = join(box.root, "outside-policy.json");
+    writeFileSync(outsidePolicy, JSON.stringify({ allowed_families: ["openai"], sensitive_terms: [] }));
+    symlinkSync(outsidePolicy, join(box.project, "qa-coordinator.project.json"));
+    box.write("playwright.config.ts", "export default {};\n");
+    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
+
+    const report = await runDoctor({ env: box.env });
+    const checks = byId(report);
+    assert.equal(report.ok, false);
+    assert.equal(report.instruction_file, null);
+    assert.equal(checks.instructions.status, "missing");
+    assert.match(checks.instructions.detail, /AGENTS\.md.*outside the project root/);
+    assert.equal(checks["project-profile"].status, "missing");
+    assert.equal(checks["model-policy"].status, "missing");
+    assert.match(checks["model-policy"].detail, /qa-coordinator\.project\.json.*outside the project root/);
+    assert.throws(() => loadConfig({ env: box.env }), /qa-coordinator\.project\.json.*outside the project root/);
+
+    rmSync(join(box.project, "AGENTS.md"));
+    rmSync(join(box.project, "qa-coordinator.project.json"));
+    box.write("docs/agents.md", COMPLETE_AGENTS);
+    symlinkSync(join(box.project, "docs", "agents.md"), join(box.project, "AGENTS.md"));
+    box.write("docs/policy.json", { allowed_families: ["openai"], sensitive_terms: [] });
+    symlinkSync(join(box.project, "docs", "policy.json"), join(box.project, "qa-coordinator.project.json"));
+    const inside = byId(await runDoctor({ env: box.env }));
+    assert.equal(inside.instructions.status, "ok");
+    assert.equal(inside["project-profile"].status, "ok");
+    assert.equal(inside["model-policy"].status, "ok");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("required headings match the whole heading text", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", "## Project profile notes\nx\n## Gate commands later\n`npm test`\n## Test conventions and more\n");
+    let checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["project-profile"].status, "missing");
+    assert.equal(checks["gate-commands"].status, "missing");
+    assert.equal(checks["test-conventions"].status, "missing");
+
+    box.write("AGENTS.md", "## Project Profile:\nx\n### 2. gate commands.\n`npm test`\n## **Test conventions**\n");
+    checks = byId(await runDoctor({ env: box.env }));
+    assert.equal(checks["project-profile"].status, "ok");
+    assert.equal(checks["gate-commands"].status, "ok");
+    assert.equal(checks["test-conventions"].status, "ok");
+  } finally {
+    box.cleanup();
+  }
+});

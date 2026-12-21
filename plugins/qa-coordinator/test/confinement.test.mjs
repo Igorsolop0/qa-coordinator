@@ -4,19 +4,23 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { confinePath, projectDirectory } from "../mcp/providers.mjs";
+import { confinePath, projectDirectory, writeRunOutput } from "../mcp/providers.mjs";
 
 const here = resolve(fileURLToPath(import.meta.url), "..");
 const serverPath = resolve(here, "../mcp/server.mjs");
@@ -45,6 +49,12 @@ process.stdin.on("end", () => {
 });
 `);
   chmodSync(cli, 0o755);
+  const whereCli = join(top, "where-cli");
+  writeFileSync(whereCli, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => process.stdout.write("CWD:" + process.cwd()));
+`);
+  chmodSync(whereCli, 0o755);
 
   const config = join(top, "models.json");
   writeFileSync(config, JSON.stringify({
@@ -63,6 +73,10 @@ process.stdin.on("end", () => {
           supportsImages: true,
           family: "openai",
         }],
+      },
+      where: {
+        family: "openai",
+        backends: [{ id: "where-cli", transport: "cli", command: whereCli, args: [], promptMode: "stdin", family: "openai" }],
       },
     },
   }));
@@ -116,8 +130,8 @@ function spawnMcpServer(env, cwd) {
   return { rpc, ask, close };
 }
 
-function runScript(sb, args) {
-  return spawnSync(process.execPath, [scriptPath, ...args], { cwd: sb.project, env: sb.env, encoding: "utf8" });
+function runScript(sb, args, cwd = sb.project) {
+  return spawnSync(process.execPath, [scriptPath, ...args], { cwd, env: sb.env, encoding: "utf8" });
 }
 
 test("confinePath rejects symlinks that lead outside the roots, dangling or not", () => {
@@ -308,4 +322,91 @@ test("ask-model.mjs confines the prompt, images and output", () => {
 test("ask-model.mjs exports only what it exported before", async () => {
   const mod = await import(scriptPath);
   assert.deepEqual(Object.keys(mod).sort(), ["ask", "loadConfig", "status"]);
+});
+
+test("a CLI reviewer runs in the project root when no cwd is given (stdio server and script)", async () => {
+  const sb = makeSandbox();
+  writeFileSync(join(sb.project, "prompt.md"), "where");
+  const mcp = spawnMcpServer(sb.env, sb.outside);
+  try {
+    const res = await mcp.ask({ profile: "where" });
+    assert.equal(res.text, `CWD:${sb.project}`);
+    const inRun = await mcp.ask({ profile: "where", cwd: sb.run });
+    assert.equal(inRun.text, `CWD:${sb.run}`);
+
+    const script = runScript(sb, ["where", join(sb.project, "prompt.md"), "where.md"], sb.run);
+    assert.equal(script.status, 0, script.stderr);
+    assert.equal(readFileSync(join(sb.run, "where.md"), "utf8"), `CWD:${sb.project}\n`);
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
+});
+
+test("hard links are refused for the output path, images and the script prompt", async () => {
+  const sb = makeSandbox();
+  writeFileSync(join(sb.outside, "target.md"), "outside\n");
+  linkSync(join(sb.outside, "target.md"), join(sb.run, "hard.md"));
+  writeFileSync(join(sb.outside, "secret.png"), PNG);
+  linkSync(join(sb.outside, "secret.png"), join(sb.project, "hard.png"));
+  writeFileSync(join(sb.outside, "secret.md"), "secret");
+  linkSync(join(sb.outside, "secret.md"), join(sb.project, "hard-prompt.md"));
+  writeFileSync(join(sb.project, "prompt.md"), "check this");
+  const mcp = spawnMcpServer(sb.env);
+  try {
+    const output = await mcp.ask({ output_path: "hard.md" });
+    assert.match(output.error, /hard link/);
+    const image = await mcp.ask({ images: ["hard.png"] });
+    assert.match(image.error, /hard link/);
+    assert.deepEqual(sb.backendCalls(), []);
+    assert.equal(readFileSync(join(sb.outside, "target.md"), "utf8"), "outside\n");
+
+    const prompt = runScript(sb, ["mock", "hard-prompt.md", "out.md"]);
+    assert.equal(prompt.status, 1);
+    assert.match(prompt.stderr, /hard link/);
+    const scriptOut = runScript(sb, ["mock", "prompt.md", "hard.md"]);
+    assert.equal(scriptOut.status, 1);
+    assert.match(scriptOut.stderr, /hard link/);
+    assert.throws(() => writeRunOutput("hard.md", "x", sb.env), /hard link/);
+    assert.equal(readFileSync(join(sb.outside, "target.md"), "utf8"), "outside\n");
+    assert.deepEqual(sb.backendCalls(), []);
+  } finally {
+    mcp.close();
+    sb.cleanup();
+  }
+});
+
+test("writeRunOutput writes nothing when the path changes after it was opened", () => {
+  const sb = makeSandbox();
+  try {
+    mkdirSync(join(sb.run, "sub"));
+    assert.throws(
+      () => writeRunOutput("sub/out.md", "payload", sb.env, {
+        afterOpen: () => {
+          renameSync(join(sb.run, "sub"), join(sb.run, "sub-moved"));
+          symlinkSync(sb.outside, join(sb.run, "sub"));
+        },
+      }),
+      /changed/,
+    );
+    assert.equal(existsSync(join(sb.outside, "out.md")), false);
+    assert.equal(statSync(join(sb.run, "sub-moved", "out.md")).size, 0);
+
+    writeFileSync(join(sb.run, "swap.md"), "old\n");
+    assert.throws(
+      () => writeRunOutput("swap.md", "payload", sb.env, {
+        afterOpen: () => {
+          unlinkSync(join(sb.run, "swap.md"));
+          writeFileSync(join(sb.run, "swap.md"), "new\n");
+        },
+      }),
+      /changed/,
+    );
+    assert.equal(readFileSync(join(sb.run, "swap.md"), "utf8"), "new\n");
+
+    assert.equal(writeRunOutput("swap.md", "replaced", sb.env), join(sb.run, "swap.md"));
+    assert.equal(readFileSync(join(sb.run, "swap.md"), "utf8"), "replaced\n");
+  } finally {
+    sb.cleanup();
+  }
 });

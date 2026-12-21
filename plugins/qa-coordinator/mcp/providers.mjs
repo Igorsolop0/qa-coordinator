@@ -9,7 +9,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync } from "node
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { closeSync, lstatSync, openSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, ftruncateSync, lstatSync, openSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { basename, parse, sep } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -18,6 +18,8 @@ const pluginRoot = resolve(here, "..");
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
 const AUTH_PROBE_TIMEOUT_MS = 2500;
+const AUTH_CACHE_TTL_MS = 30_000;
+const KILL_GRACE_MS = 1000;
 const OLLAMA_PROBE_TIMEOUT_MS = 2000;
 const PROJECT_OVERRIDE_NAME = "qa-coordinator.project.json";
 
@@ -59,7 +61,20 @@ const BASE_CHILD_ENV = [
   "XDG_STATE_HOME",
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
 ];
+
+const WINDOWS_CHILD_ENV = ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT"];
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
 export const CLI_PRESETS = {
   codex: {
@@ -81,9 +96,11 @@ export const CLI_PRESETS = {
     promptMode: "stdin",
     loginCommand: "agy login",
     authProbe: ["login", "--status"],
-    family: "google",
+    gateway: true,
+    operator: "google",
+    defaultFamily: "google",
     supportsImages: false,
-    notes: "Google account subscription via Antigravity CLI in plan mode with the sandbox enabled",
+    notes: "Google account subscription via Antigravity CLI in plan mode with the sandbox enabled; it can run models of several vendors",
   },
   "gemini-cli": {
     command: "gemini",
@@ -132,9 +149,9 @@ export const CLI_PRESETS = {
     loginCommand: "opencode auth login",
     authProbe: ["auth", "list", "--format", "json"],
     authProbeKind: "opencode-list",
-    family: "opencode",
+    gateway: true,
     supportsImages: true,
-    notes: "OpenCode CLI plan agent. File edits are denied; images attach with --file.",
+    notes: "OpenCode CLI plan agent; it calls the providers it is signed in to. File edits are denied; images attach with --file.",
   },
 };
 
@@ -143,6 +160,7 @@ export const DEFAULT_CONFIG = {
     max_output_tokens: 8000,
     timeout_seconds: 300,
     max_calls_per_run: 20,
+    max_calls_per_process: 100,
   },
   profiles: {
     gpt: {
@@ -167,7 +185,7 @@ export const DEFAULT_CONFIG = {
       description: "Independent bias reader & visual checker (Antigravity CLI subscription -> Gemini CLI -> Gemini API)",
       family: "google",
       backends: [
-        { id: "antigravity-cli", transport: "cli", preset: "antigravity", model_env: "QA_ANTIGRAVITY_MODEL", model: "", family: "google" },
+        { id: "antigravity-cli", transport: "cli", preset: "antigravity", model_env: "QA_ANTIGRAVITY_MODEL", model: "" },
         { id: "gemini-cli", transport: "cli", preset: "gemini-cli", model_env: "QA_GEMINI_CLI_MODEL", model: "", family: "google" },
         {
           id: "gemini-api",
@@ -222,7 +240,6 @@ export const DEFAULT_CONFIG = {
     },
     openrouter: {
       description: "OpenRouter OpenAI-compatible gateway",
-      family: "openrouter",
       backends: [
         {
           id: "openrouter-api",
@@ -232,7 +249,8 @@ export const DEFAULT_CONFIG = {
           api_key_env: "OPENROUTER_API_KEY",
           model_env: "QA_OPENROUTER_MODEL",
           model: "",
-          family: "openrouter",
+          gateway: true,
+          operator: "openrouter",
         },
       ],
     },
@@ -254,9 +272,8 @@ export const DEFAULT_CONFIG = {
     },
     opencode: {
       description: "OpenCode CLI (multi-provider local auth)",
-      family: "opencode",
       backends: [
-        { id: "opencode-cli", transport: "cli", preset: "opencode", model_env: "QA_OPENCODE_MODEL", model: "", family: "opencode" },
+        { id: "opencode-cli", transport: "cli", preset: "opencode", model_env: "QA_OPENCODE_MODEL", model: "" },
       ],
     },
     ollama: {
@@ -288,17 +305,38 @@ export function envValue(env, name) {
   return value;
 }
 
-export function deriveFamily(model, fallback = "") {
-  const id = String(model || "").toLowerCase();
-  if (!id) return fallback;
+export function normalizeFamily(value) {
+  return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
+}
+
+// Maps a model id to the vendor family of the model. Open-weight models count as "local" only when
+// they are served from this machine (options.loopback); elsewhere they map to their vendor.
+export function deriveFamily(model, options = {}) {
+  const id = String(model || "").trim().toLowerCase();
+  if (!id) return null;
   if (/(^|[/_:.-])(gpt|o[1-9]|openai|codex)/.test(id)) return "openai";
   if (/(^|[/_:.-])(claude|anthropic)/.test(id)) return "anthropic";
   if (/(^|[/_:.-])(gemini|google)/.test(id)) return "google";
   if (id.includes("deepseek")) return "deepseek";
   if (/(^|[/_:.-])(glm|zhipu|zai)/.test(id)) return "zhipu";
   if (/(^|[/_:.-])(grok|xai)/.test(id)) return "xai";
-  if (/(^|[/_:.-])(qwen|llama|mistral|ollama)/.test(id)) return "local";
-  return fallback;
+  if (options.loopback && /(^|[/_:.-])(qwen|llama|mistral|ollama)/.test(id)) return "local";
+  if (/(^|[/_:.-])llama/.test(id)) return "meta";
+  if (/(^|[/_:.-])qwen/.test(id)) return "alibaba";
+  if (/(^|[/_:.-])mistral/.test(id)) return "mistral";
+  return null;
+}
+
+function urlHost(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function isLoopbackUrl(url) {
+  return LOOPBACK_HOSTS.has(urlHost(url));
 }
 
 function isExecutable(filePath) {
@@ -367,13 +405,21 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     : raw.requires_key !== undefined
       ? Boolean(raw.requires_key)
       : transport !== "cli";
-  const model = raw.model || "";
-  const family = raw.family || preset?.family || deriveFamily(model, profileFamily) || profileFamily || null;
+  const model = typeof raw.model === "string" ? raw.model.trim() : "";
+  const gateway = typeof raw.gateway === "boolean" ? raw.gateway : Boolean(preset?.gateway);
+  const imageFlag = raw.imageFlag || raw.image_flag || preset?.imageFlag || null;
 
   return {
     id: raw.id || raw.preset || fallbackId,
     transport,
     preset: raw.preset || null,
+    gateway,
+    operator: gateway ? normalizeFamily(raw.operator) || normalizeFamily(preset?.operator) : null,
+    configFamily: normalizeFamily(raw.family),
+    presetFamily: normalizeFamily(preset?.family),
+    defaultFamily: gateway ? normalizeFamily(preset?.defaultFamily) : null,
+    profileFamily: normalizeFamily(profileFamily),
+    configModel: model,
     command: raw.command || preset?.command || null,
     args: Array.isArray(raw.args) ? raw.args : preset?.args ? [...preset.args] : null,
     modelFlag: raw.modelFlag || raw.model_flag || preset?.modelFlag || null,
@@ -382,15 +428,14 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     loginCommand: raw.loginCommand || raw.login_command || preset?.loginCommand || null,
     authProbe: raw.authProbe || raw.auth_probe || preset?.authProbe || null,
     authProbeKind: raw.authProbeKind || raw.auth_probe_kind || preset?.authProbeKind || "exit",
-    imageFlag: raw.imageFlag || raw.image_flag || preset?.imageFlag || null,
-    supportsImages: raw.supportsImages ?? raw.supports_images ?? preset?.supportsImages ?? transport !== "cli",
+    imageFlag,
+    supportsImages: raw.supportsImages ?? raw.supports_images ?? preset?.supportsImages ?? (transport !== "cli" || Boolean(imageFlag)),
     baseUrl,
     baseUrlEnv,
     apiKeyEnv,
     requiresKey,
     modelEnv,
     model,
-    family,
     probe: raw.probe || (raw.id === "ollama-local" || /11434/.test(baseUrl) ? "ollama" : null),
     maxTokensParam: raw.max_tokens_param || raw.maxTokensParam || null,
     headers: raw.headers && typeof raw.headers === "object" ? raw.headers : {},
@@ -399,18 +444,18 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
 
 function normalizeProfile(name, raw) {
   if (!raw || typeof raw !== "object") return null;
+  const family = normalizeFamily(raw.family);
   if (raw.enabled === false) {
-    return { name, description: raw.description || "", family: raw.family || null, enabled: false, backends: [] };
+    return { name, description: raw.description || "", family, enabled: false, backends: [] };
   }
   const rawList = Array.isArray(raw.backends) ? raw.backends : [raw];
-  const family = raw.family || null;
   const backends = rawList
-    .map((b, i) => normalizeBackend(b, `${name}-${i + 1}`, family || ""))
+    .map((b, i) => normalizeBackend(b, `${name}-${i + 1}`, family))
     .filter(Boolean);
   return {
     name,
     description: raw.description || "",
-    family: family || backends.find((b) => b.family)?.family || null,
+    family,
     enabled: backends.length > 0,
     backends,
   };
@@ -430,11 +475,7 @@ function applyProjectOverride(profiles, override) {
     if (typeof spec.model === "string" && spec.model.trim()) {
       profiles[name] = {
         ...profiles[name],
-        backends: profiles[name].backends.map((b) => ({
-          ...b,
-          model: spec.model.trim(),
-          family: deriveFamily(spec.model, b.family),
-        })),
+        backends: profiles[name].backends.map((b) => ({ ...b, model: spec.model.trim() })),
       };
     }
     if (spec.backends && typeof spec.backends === "object" && !Array.isArray(spec.backends)) {
@@ -443,7 +484,7 @@ function applyProjectOverride(profiles, override) {
         backends: profiles[name].backends.map((b) => {
           const next = Object.hasOwn(spec.backends, b.id) ? spec.backends[b.id] : null;
           if (!next || typeof next !== "object" || typeof next.model !== "string" || !next.model.trim()) return b;
-          return { ...b, model: next.model.trim(), family: deriveFamily(next.model, b.family) };
+          return { ...b, model: next.model.trim() };
         }),
       };
     }
@@ -526,9 +567,16 @@ function isInside(root, target) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function assertSingleLink(info, label, target) {
+  if (info?.isFile() && info.nlink > 1) {
+    throw new Error(`${label} is a hard link (${info.nlink} names for one file), refused: ${target}`);
+  }
+}
+
 // Returns the real path of target when it lies inside one of the roots. Relative targets resolve
 // against options.base (default: the first root); a leading ~/ is the home directory. With
-// options.noFollowLeaf an existing symlink as the last component is rejected.
+// options.noFollowLeaf an existing symlink as the last component is rejected, and with
+// options.refuseHardLinks an existing file with more than one link is rejected.
 export function confinePath(target, roots, options = {}) {
   const label = options.label || "path";
   if (typeof target !== "string" || !target.trim()) {
@@ -550,7 +598,29 @@ export function confinePath(target, roots, options = {}) {
     } catch {}
     if (leafInfo?.isSymbolicLink()) throw new Error(`${label} is a symbolic link: ${target}`);
   }
+  if (options.refuseHardLinks) {
+    let info = null;
+    try {
+      info = lstatSync(resolved);
+    } catch {}
+    assertSingleLink(info, label, target);
+  }
   return resolved;
+}
+
+// Reads a regular file inside the roots without following a final symlink and refuses hard links.
+export function readConfinedFile(target, roots, options = {}) {
+  const label = options.label || "path";
+  const confined = confinePath(target, roots, options);
+  const fd = openSync(confined, constants.O_RDONLY | O_NOFOLLOW);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`${label} is not a regular file: ${target}`);
+    assertSingleLink(info, label, target);
+    return { path: confined, data: readFileSync(fd) };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function confineWorkingDirectory(cwd, env = process.env) {
@@ -564,20 +634,37 @@ export function confineWorkingDirectory(cwd, env = process.env) {
   return resolved;
 }
 
-const OUTPUT_SCOPE = { label: "output path", scope: "run directory", noFollowLeaf: true };
+const OUTPUT_SCOPE = { label: "output path", scope: "run directory", noFollowLeaf: true, refuseHardLinks: true };
 
 export function resolveRunOutputPath(target, env = process.env) {
   const runDir = runDirectory(env);
   return confinePath(target, [runDir], { ...OUTPUT_SCOPE, base: runDir, env });
 }
 
-export function writeRunOutput(target, text, env = process.env) {
+// Opens without truncating, then checks that the open file is still the confined path before the
+// first byte is written. options.afterOpen runs between the two steps.
+export function writeRunOutput(target, text, env = process.env, options = {}) {
   const runDir = runDirectory(env);
   const first = resolveRunOutputPath(target, env);
   mkdirSync(dirname(first), { recursive: true });
   const confined = confinePath(first, [runDir], { ...OUTPUT_SCOPE, env });
-  const fd = openSync(confined, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | O_NOFOLLOW, 0o666);
+  const fd = openSync(confined, constants.O_WRONLY | constants.O_CREAT | O_NOFOLLOW, 0o666);
   try {
+    options.afterOpen?.(confined);
+    const opened = fstatSync(fd);
+    let current = null;
+    try {
+      const again = confinePath(first, [runDir], { ...OUTPUT_SCOPE, env });
+      current = again === confined ? lstatSync(again) : null;
+    } catch (err) {
+      throw new Error(`output path changed while it was opened, nothing written: ${target} (${err.message})`);
+    }
+    if (!current || current.dev !== opened.dev || current.ino !== opened.ino) {
+      throw new Error(`output path changed while it was opened, nothing written: ${target}`);
+    }
+    if (!opened.isFile()) throw new Error(`output path is not a regular file: ${target}`);
+    assertSingleLink(opened, OUTPUT_SCOPE.label, target);
+    ftruncateSync(fd, 0);
     writeFileSync(fd, text.endsWith("\n") ? text : `${text}\n`);
   } finally {
     closeSync(fd);
@@ -587,16 +674,20 @@ export function writeRunOutput(target, text, env = process.env) {
 
 export function loadConfig(options = {}) {
   const env = options.env || process.env;
-  const projectDir = resolve(options.projectDir || options.cwd || projectDirectory(env));
+  const projectDir = resolve(options.projectDir || projectDirectory(env));
   const explicit = options.configPath || envValue(env, "QA_COORDINATOR_CONFIG") || null;
   const homeConfig = userConfigPath(env);
 
   let loadedPath = null;
   let userConfig = null;
-  if (explicit && existsSync(explicit)) {
+  if (explicit) {
+    if (!existsSync(explicit)) {
+      const source = options.configPath ? "configPath" : "QA_COORDINATOR_CONFIG";
+      throw new Error(`configuration file not found: ${explicit} (from ${source}); fix the path or unset it`);
+    }
     loadedPath = explicit;
     userConfig = readJsonFile(explicit);
-  } else if (!explicit && existsSync(homeConfig)) {
+  } else if (existsSync(homeConfig)) {
     loadedPath = homeConfig;
     userConfig = readJsonFile(homeConfig);
   }
@@ -633,8 +724,18 @@ export function loadConfig(options = {}) {
 
   const projectPath = resolve(projectDir, PROJECT_OVERRIDE_NAME);
   const policy = { allowed_families: null, sensitive_terms: null, test_dir: null };
-  if (existsSync(projectPath)) {
-    const project = readJsonFile(projectPath);
+  let projectReal = null;
+  try {
+    lstatSync(projectPath);
+    projectReal = confinePath(projectPath, [projectDir]);
+  } catch (err) {
+    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+      throw new Error(`${projectPath} points outside the project root; ${PROJECT_OVERRIDE_NAME} must be a file inside the project`);
+    }
+  }
+  if (projectReal && !existsSync(projectReal)) projectReal = null;
+  if (projectReal) {
+    const project = readJsonFile(projectReal);
     if (!project || typeof project !== "object" || Array.isArray(project)) {
       throw new Error(`${projectPath} must contain a JSON object`);
     }
@@ -669,22 +770,9 @@ export function loadConfig(options = {}) {
   return {
     path: loadedPath,
     source: loadedPath ? "file" : "built-in-defaults",
-    project_path: existsSync(projectPath) ? projectPath : null,
+    project_path: projectReal ? projectPath : null,
     config: { limits, profiles: mergedProfiles, policy },
   };
-}
-
-function resolveModel(backend, overrideModel, env = process.env) {
-  const fromEnv = backend.modelEnv ? envValue(env, backend.modelEnv) : "";
-  const configured = fromEnv || backend.model || "";
-  if (!overrideModel) return configured;
-  if (!configured) return overrideModel;
-  const overrideFamily = deriveFamily(overrideModel, "");
-  const backendFamily = backend.family || deriveFamily(configured, "");
-  if (overrideFamily && backendFamily && overrideFamily !== backendFamily && backend.family !== "openrouter" && backend.family !== "opencode") {
-    return configured;
-  }
-  return overrideModel;
 }
 
 function resolveBaseUrl(backend, env = process.env) {
@@ -692,13 +780,75 @@ function resolveBaseUrl(backend, env = process.env) {
   return raw.replace(/\/+$/, "");
 }
 
+// The family of the model that answers on this backend, and for a gateway the operator that also
+// receives the prompt. A fixed backend's family comes from its configuration only; a gateway's
+// follows the model it will run.
+function servesFromThisMachine(backend, env) {
+  const url = backend.transport === "cli" ? "" : resolveBaseUrl(backend, env);
+  return { url, loopback: Boolean(url) && isLoopbackUrl(url) };
+}
+
+export function backendFamily(backend, model, env = process.env) {
+  const { url, loopback } = servesFromThisMachine(backend, env);
+  if (backend.gateway) {
+    const family = model ? deriveFamily(model, { loopback }) : backend.defaultFamily;
+    return { family: family || null, operator: backend.operator || null, error: null };
+  }
+  const declared = backend.configFamily || backend.profileFamily;
+  const family = backend.configFamily
+    || backend.presetFamily
+    || deriveFamily(backend.configModel, { loopback })
+    || backend.profileFamily
+    || (url ? urlHost(url) || null : null);
+  if ((family === "local" || declared === "local") && url && !loopback) {
+    return {
+      family: null,
+      operator: null,
+      error: `family "local" needs a base URL on this machine (localhost, 127.0.0.1 or ::1), but "${backend.id}" sends to ${url}`,
+    };
+  }
+  return { family: family || null, operator: null, error: null };
+}
+
+function resolveModel(backend, overrideModel, env = process.env) {
+  const fromEnv = backend.modelEnv ? envValue(env, backend.modelEnv) : "";
+  const configured = fromEnv || backend.model || "";
+  const override = typeof overrideModel === "string" ? overrideModel.trim() : "";
+  if (!override) return configured;
+  if (backend.gateway) return override;
+  const overrideFamily = deriveFamily(override, { loopback: servesFromThisMachine(backend, env).loopback });
+  const fixed = backendFamily(backend, configured, env).family;
+  if (overrideFamily && fixed && overrideFamily !== fixed) return configured;
+  return override;
+}
+
+// Returns null when the policy allows the backend, else the reason and the families that are missing.
+function policyDenial(allowed, { family, operator }, subject) {
+  if (!allowed) return null;
+  const missing = [];
+  if (family && !allowed.includes(family)) missing.push(family);
+  if (operator && operator !== family && !allowed.includes(operator)) missing.push(operator);
+  if (!family) {
+    return { reason: `${subject} has no model family, so ${PROJECT_OVERRIDE_NAME} cannot allow it`, missing };
+  }
+  if (missing.length === 0) return null;
+  const parts = [];
+  if (missing.includes(family)) parts.push(`family "${family}"`);
+  if (operator && operator !== family && missing.includes(operator)) parts.push(`gateway operator "${operator}"`);
+  return { reason: `${parts.join(" and ")} ${parts.length > 1 ? "are" : "is"} not allowed by ${PROJECT_OVERRIDE_NAME}`, missing };
+}
+
 function scrubbedEnv(env, backend) {
   const out = {};
-  for (const key of BASE_CHILD_ENV) {
-    if (env[key] != null && env[key] !== "") out[key] = env[key];
+  const keys = process.platform === "win32" ? [...BASE_CHILD_ENV, ...WINDOWS_CHILD_ENV] : BASE_CHILD_ENV;
+  for (const key of keys) {
+    const value = envValue(env, key);
+    if (value) out[key] = value;
   }
-  for (const [key, value] of Object.entries(env)) {
-    if (key.startsWith("LC_") && value) out[key] = value;
+  for (const key of Object.keys(env || {})) {
+    if (!key.startsWith("LC_")) continue;
+    const value = envValue(env, key);
+    if (value) out[key] = value;
   }
   if (backend?.preset === "gemini-cli" || backend?.command === "gemini") {
     for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI"]) {
@@ -706,8 +856,7 @@ function scrubbedEnv(env, backend) {
       if (value) out[key] = value;
     }
   }
-  if (!out.PATH) out.PATH = env.PATH || "";
-  if (!out.HOME) out.HOME = envValue(env, "HOME") || homedir();
+  if (!out.HOME) out.HOME = homedir();
   return out;
 }
 
@@ -725,30 +874,53 @@ function redactSecrets(text, env = process.env) {
   return out;
 }
 
+// SIGTERM now, SIGKILL after a grace period, and the pipes closed at once so that a grandchild
+// holding them cannot keep the caller waiting.
+function terminate(child) {
+  try { child.kill("SIGTERM"); } catch {}
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  }, KILL_GRACE_MS);
+  timer.unref();
+  child.once("exit", () => clearTimeout(timer));
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    try { stream?.destroy(); } catch {}
+  }
+}
+
 function spawnCaptured(commandPath, args, { env, timeoutMs }) {
   return new Promise((resolvePromise) => {
-    const child = spawn(commandPath, args, {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
     let stdout = "";
     let stderr = "";
     let settled = false;
-    const timer = setTimeout(() => {
-      try { child.kill("SIGTERM"); } catch {}
+    let timer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ error: null, status: null, timedOut: false, stdout, stderr, ...result });
+    };
+    let child;
+    try {
+      child = spawn(commandPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      finish({ error: err });
+      return;
+    }
+    timer = setTimeout(() => {
+      terminate(child);
+      finish({ timedOut: true });
     }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { stdout = capAppend(stdout, chunk, MAX_STDERR_BYTES); });
     child.stderr.on("data", (chunk) => { stderr = capAppend(stderr, chunk, MAX_STDERR_BYTES); });
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(result);
-    };
-    child.on("error", (err) => finish({ error: err, status: null, stdout, stderr }));
-    child.on("close", (code) => finish({ error: null, status: code, stdout, stderr }));
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+    child.on("error", (err) => finish({ error: err }));
+    child.on("close", (code) => finish({ status: code }));
   });
 }
 
@@ -776,17 +948,53 @@ function opencodeLoggedIn(stdout) {
   return /\b(stored|environment|oauth|api key)\b/i.test(text);
 }
 
-async function probeCliAuth(commandPath, backend, env) {
-  if (!Array.isArray(backend.authProbe) || backend.authProbe.length === 0) return null;
-  const result = await spawnCaptured(commandPath, backend.authProbe, {
-    env: scrubbedEnv(env, backend),
-    timeoutMs: AUTH_PROBE_TIMEOUT_MS,
+const authCache = new Map();
+
+export function clearAuthCache() {
+  authCache.clear();
+}
+
+async function runAuthProbe(commandPath, backend, env, timeoutMs) {
+  const result = await spawnCaptured(commandPath, backend.authProbe, { env: scrubbedEnv(env, backend), timeoutMs });
+  if (result.error) return { state: "spawn-error", code: result.error.code || result.error.message };
+  if (result.timedOut) return { state: "timeout", timeoutMs };
+  const loggedIn = backend.authProbeKind === "opencode-list"
+    ? result.status === 0 && opencodeLoggedIn(result.stdout)
+    : result.status === 0;
+  return { state: loggedIn ? "signed-in" : "signed-out" };
+}
+
+// Auth results live for AUTH_CACHE_TTL_MS, keyed by binary and probe. useCache: false probes again
+// and refills the entry.
+function checkCliAuth(commandPath, backend, env, { useCache = false, timeoutMs = AUTH_PROBE_TIMEOUT_MS } = {}) {
+  const key = JSON.stringify([commandPath, backend.authProbe, backend.authProbeKind]);
+  const hit = authCache.get(key);
+  if (useCache && hit && (hit.expires === null || hit.expires > Date.now())) return hit.promise;
+  const entry = { expires: null, promise: null };
+  entry.promise = runAuthProbe(commandPath, backend, env, timeoutMs).then((result) => {
+    entry.expires = Date.now() + AUTH_CACHE_TTL_MS;
+    return result;
   });
-  if (result.error) return { checked: false, loggedIn: null };
-  if (backend.authProbeKind === "opencode-list") {
-    return { checked: true, loggedIn: result.status === 0 && opencodeLoggedIn(result.stdout) };
+  authCache.set(key, entry);
+  return entry.promise;
+}
+
+function authProbeFailure(backend, auth) {
+  if (auth?.state === "signed-out") {
+    return {
+      code: "NOT_SIGNED_IN",
+      reason: `CLI "${backend.command}" installed but not signed in`,
+      setup: backend.loginCommand || `sign in to ${backend.command}`,
+    };
   }
-  return { checked: true, loggedIn: result.status === 0 };
+  if (auth?.state === "spawn-error") {
+    return {
+      code: "AUTH_PROBE_FAILED",
+      reason: `auth probe of CLI "${backend.command}" could not start (${auth.code})`,
+      setup: `check that "${backend.command}" runs from a shell, then ${backend.loginCommand || "sign in"}`,
+    };
+  }
+  return null;
 }
 
 function ollamaTagsUrl(baseUrl) {
@@ -818,54 +1026,70 @@ async function probeOllama(backend, env, model) {
   }
 }
 
+// options.authCache: reuse a CLI auth result younger than AUTH_CACHE_TTL_MS (default: probe again).
+// options.authProbeTimeoutMs: how long an auth probe may take before its result counts as unknown.
 export async function probeBackend(backend, options = {}) {
   const env = options.env || process.env;
   const checkAuth = options.checkAuth !== false;
   const model = resolveModel(backend, null, env) || null;
+  const { family, operator, error: familyError } = backendFamily(backend, model, env);
+  const identity = { id: backend.id, transport: backend.transport, family, gateway: Boolean(backend.gateway) };
+  if (operator) identity.operator = operator;
+
+  if (familyError) {
+    return {
+      ...identity,
+      ...(backend.transport === "cli" ? { preset: backend.preset, command: backend.command } : { base_url: resolveBaseUrl(backend, env) }),
+      ready: false,
+      config_error: true,
+      reason: `configuration error: ${familyError}`,
+      setup: `set "family" to the model's vendor on "${backend.id}" in models.json, or point ${backend.baseUrlEnv || "base_url"} at this machine`,
+      model,
+    };
+  }
 
   if (backend.transport === "cli") {
+    const cliIdentity = { ...identity, preset: backend.preset, command: backend.command };
     const binPath = findBinary(backend.command, env);
     if (!binPath) {
       return {
-        id: backend.id,
-        transport: "cli",
-        preset: backend.preset,
-        command: backend.command,
-        family: backend.family,
+        ...cliIdentity,
         ready: false,
         reason: `binary "${backend.command}" not found in PATH`,
         setup: backend.loginCommand || `install "${backend.command}" and sign in`,
         model,
       };
     }
-    const auth = checkAuth && backend.authProbe ? await probeCliAuth(binPath, backend, env) : null;
-    if (auth?.checked && auth.loggedIn === false) {
+    const auth = checkAuth && backend.authProbe?.length
+      ? await checkCliAuth(binPath, backend, env, {
+        useCache: options.authCache === true,
+        timeoutMs: options.authProbeTimeoutMs || AUTH_PROBE_TIMEOUT_MS,
+      })
+      : null;
+    const failure = authProbeFailure(backend, auth);
+    if (failure) {
       return {
-        id: backend.id,
-        transport: "cli",
-        preset: backend.preset,
-        command: backend.command,
-        family: backend.family,
+        ...cliIdentity,
         binary: binPath,
         ready: false,
-        auth_checked: true,
-        reason: `CLI "${backend.command}" installed but not signed in`,
-        setup: backend.loginCommand || `sign in to ${backend.command}`,
+        auth_checked: auth.state === "signed-out",
+        reason: failure.reason,
+        setup: failure.setup,
         model,
       };
     }
-    return {
-      id: backend.id,
-      transport: "cli",
-      preset: backend.preset,
-      command: backend.command,
-      family: backend.family,
+    const ready = {
+      ...cliIdentity,
       binary: binPath,
       ready: true,
-      auth_checked: Boolean(auth?.checked),
+      auth_checked: auth?.state === "signed-in",
       setup: backend.loginCommand || null,
       model,
     };
+    if (auth?.state === "timeout") {
+      ready.auth_note = `auth probe timed out after ${auth.timeoutMs / 1000}s, so the sign-in state is unknown`;
+    }
+    return ready;
   }
 
   const baseUrl = resolveBaseUrl(backend, env);
@@ -874,23 +1098,17 @@ export async function probeBackend(backend, options = {}) {
 
   if (!baseUrl) {
     return {
-      id: backend.id,
-      transport: backend.transport,
-      family: backend.family,
+      ...identity,
       ready: false,
       reason: "base_url is not configured",
       setup: `set base_url or ${backend.baseUrlEnv || "config base_url"}`,
       model,
     };
   }
+  const apiIdentity = { ...identity, base_url: baseUrl, api_key_env: backend.apiKeyEnv || null, key_present: keyPresent };
   if (needsKey && !keyPresent) {
     return {
-      id: backend.id,
-      transport: backend.transport,
-      family: backend.family,
-      base_url: baseUrl,
-      api_key_env: backend.apiKeyEnv || null,
-      key_present: false,
+      ...apiIdentity,
       ready: false,
       reason: `${backend.apiKeyEnv || "API key"} is not set`,
       setup: backend.apiKeyEnv ? `export ${backend.apiKeyEnv}=...` : "set api_key_env in models.json",
@@ -899,12 +1117,7 @@ export async function probeBackend(backend, options = {}) {
   }
   if (!model) {
     return {
-      id: backend.id,
-      transport: backend.transport,
-      family: backend.family,
-      base_url: baseUrl,
-      api_key_env: backend.apiKeyEnv || null,
-      key_present: keyPresent,
+      ...apiIdentity,
       requires_key: needsKey,
       ready: false,
       reason: `no model configured (set "model" or ${backend.modelEnv || "model"})`,
@@ -917,12 +1130,7 @@ export async function probeBackend(backend, options = {}) {
     const probe = await probeOllama(backend, env, model);
     if (!probe.ready) {
       return {
-        id: backend.id,
-        transport: backend.transport,
-        family: backend.family,
-        base_url: baseUrl,
-        api_key_env: backend.apiKeyEnv || null,
-        key_present: keyPresent,
+        ...apiIdentity,
         requires_key: needsKey,
         ready: false,
         reason: probe.reason,
@@ -932,45 +1140,34 @@ export async function probeBackend(backend, options = {}) {
     }
   }
 
+  return { ...apiIdentity, requires_key: needsKey, ready: true, model };
+}
+
+function applyPolicy(probe, allowed, name) {
+  if (!allowed || probe.config_error) return probe;
+  const denial = policyDenial(allowed, probe, `profile "${name}"`);
+  if (!denial) return probe;
+  const missing = denial.missing.map((family) => `"${family}"`).join(" and ");
   return {
-    id: backend.id,
-    transport: backend.transport,
-    family: deriveFamily(model, backend.family),
-    base_url: baseUrl,
-    api_key_env: backend.apiKeyEnv || null,
-    key_present: keyPresent,
-    requires_key: needsKey,
-    ready: true,
-    model,
+    ...probe,
+    ready: false,
+    family_allowed: false,
+    ready_if_allowed: probe.ready,
+    missing_families: denial.missing,
+    reason: denial.reason,
+    setup: probe.family
+      ? `add ${missing} to allowed_families in ${PROJECT_OVERRIDE_NAME}`
+      : probe.gateway
+        ? `give "${probe.id}" a model id whose vendor is recognised, or set "gateway": false and "family" on it in models.json`
+        : `set "family" on profile "${name}" in models.json`,
   };
 }
 
 export async function status(options = {}) {
   const { path, source, project_path, config } = loadConfig(options);
   const allowed = config.policy.allowed_families;
-  const profiles = {};
-  for (const [name, profile] of Object.entries(config.profiles)) {
-    const backends = [];
-    for (const backend of profile.backends) {
-      const probe = await probeBackend(backend, options);
-      const family = String(probe.family || "").toLowerCase();
-      if (allowed && !allowed.includes(family)) {
-        backends.push({
-          ...probe,
-          ready: false,
-          family_allowed: false,
-          ready_if_allowed: probe.ready,
-          reason: family
-            ? `family "${probe.family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`
-            : `profile "${name}" has no model family, so ${PROJECT_OVERRIDE_NAME} cannot allow it`,
-          setup: family
-            ? `add "${family}" to allowed_families in ${PROJECT_OVERRIDE_NAME}`
-            : `set "family" on profile "${name}" in models.json`,
-        });
-      } else {
-        backends.push(probe);
-      }
-    }
+  const entries = await Promise.all(Object.entries(config.profiles).map(async ([name, profile]) => {
+    const backends = await Promise.all(profile.backends.map(async (backend) => applyPolicy(await probeBackend(backend, options), allowed, name)));
     const active = backends.find((b) => b.ready) || null;
     let reason = null;
     if (!active) {
@@ -978,22 +1175,22 @@ export async function status(options = {}) {
         || (backends.length > 0 && backends.every((b) => b.family_allowed === false) ? backends[0] : null);
       reason = blocked ? blocked.reason : backends.find((b) => b.reason)?.reason || null;
     }
-    profiles[name] = {
+    return [name, {
       ready: Boolean(active),
       active_backend: active ? active.id : null,
       active_transport: active ? active.transport : null,
-      family: active?.family || profile.family || null,
+      family: active ? active.family : profile.family || backends.find((b) => b.family)?.family || null,
       description: profile.description,
       reason,
       backends,
-    };
-  }
+    }];
+  }));
   return {
     config_path: path,
     config_source: source,
     project_path,
     policy: config.policy,
-    profiles,
+    profiles: Object.fromEntries(entries),
   };
 }
 
@@ -1018,12 +1215,8 @@ function loadImages(images = [], options = {}) {
     const confined = confinePath(p, roots, { base, env, label: "image path" });
     const type = MIME_TYPES[extname(confined).toLowerCase()];
     if (!type) throw new Error(`unsupported image type: ${p}`);
-    const fd = openSync(confined, constants.O_RDONLY | O_NOFOLLOW);
-    try {
-      return { path: confined, type, data: readFileSync(fd).toString("base64") };
-    } finally {
-      closeSync(fd);
-    }
+    const { data } = readConfinedFile(confined, roots, { env, label: "image path" });
+    return { path: confined, type, data: data.toString("base64") };
   });
 }
 
@@ -1093,32 +1286,41 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
   const childEnv = scrubbedEnv(env, backend);
 
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(binPath, args, {
-      cwd: cwd || process.cwd(),
-      env: childEnv,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
     let stdout = "";
     let stderr = "";
     let settled = false;
-    let timedOut = false;
-    let overflow = false;
+    let timer = null;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch {}
-      }, 2000).unref();
+    let child;
+    try {
+      child = spawn(binPath, args, {
+        cwd: cwd || projectDirectory(env),
+        env: childEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      rejectPromise(new Error(`failed to spawn "${backend.command}": ${err.message}`));
+      return;
+    }
+
+    timer = setTimeout(() => {
+      terminate(child);
+      settle(rejectPromise, new Error(`CLI "${backend.command}" timed out after ${Math.round(timeoutMs / 1000)}s`));
     }, timeoutMs);
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (settled) return;
       if (stdout.length + chunk.length > MAX_STDOUT_BYTES) {
-        overflow = true;
-        child.kill("SIGTERM");
+        terminate(child);
+        settle(rejectPromise, new Error(`CLI "${backend.command}" exceeded the stdout buffer cap`));
         return;
       }
       stdout += chunk;
@@ -1126,39 +1328,28 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
     child.stderr.on("data", (chunk) => {
       stderr = capAppend(stderr, chunk, MAX_STDERR_BYTES);
     });
-
-    child.stdin.on("error", (err) => {
-      if (err?.code === "EPIPE" || err?.code === "EOF") return;
-    });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+    child.stdin.on("error", () => {});
 
     child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectPromise(new Error(`failed to spawn "${backend.command}": ${err.message}`));
+      settle(rejectPromise, new Error(`failed to spawn "${backend.command}": ${err.message}`));
     });
 
     child.on("close", (code, signal) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (timedOut) {
-        return rejectPromise(new Error(`CLI "${backend.command}" timed out after ${Math.round(timeoutMs / 1000)}s`));
-      }
-      if (overflow) {
-        return rejectPromise(new Error(`CLI "${backend.command}" exceeded the stdout buffer cap`));
-      }
       if (code !== 0) {
         const snippet = redactSecrets((stderr || stdout).trim(), env).slice(0, 400);
-        return rejectPromise(
+        return settle(
+          rejectPromise,
           new Error(`CLI "${backend.command}" exited with code ${code}${signal ? ` (signal ${signal})` : ""}${snippet ? `: ${snippet}` : ""}`),
         );
       }
       const text = stdout.trim();
       if (!text) {
-        return rejectPromise(new Error(`CLI "${backend.command}" returned empty output`));
+        return settle(rejectPromise, new Error(`CLI "${backend.command}" returned empty output`));
       }
-      resolvePromise({
+      settle(resolvePromise, {
         text,
         model: model || `${backend.preset || backend.command}-default`,
         usage: {},
@@ -1310,15 +1501,12 @@ export async function askProfile(profileName, prompt, options = {}) {
   const blocked = [];
   if (allowed) {
     for (const backend of configured.backends) {
-      const routed = backend.transport === "cli" ? backend.family : deriveFamily(resolveModel(backend, null, env), backend.family);
-      const called = deriveFamily(resolveModel(backend, options.model, env), backend.family);
-      const denied = [routed, called].find((family) => !allowed.includes(String(family || "").toLowerCase()));
-      if (denied !== undefined) blocked.push({ backend, family: denied });
-    }
-    for (const entry of blocked) {
-      entry.reason = entry.family
-        ? `family "${entry.family}" is not allowed by ${PROJECT_OVERRIDE_NAME}`
-        : `backend "${entry.backend.id}" has no model family, so ${PROJECT_OVERRIDE_NAME} cannot allow it`;
+      const routed = backendFamily(backend, resolveModel(backend, null, env), env);
+      const called = backendFamily(backend, resolveModel(backend, options.model, env), env);
+      if (routed.error || called.error) continue;
+      const subject = `backend "${backend.id}"`;
+      const denial = policyDenial(allowed, routed, subject) || policyDenial(allowed, called, subject);
+      if (denial) blocked.push({ backend, reason: denial.reason });
     }
     if (blocked.length === configured.backends.length) {
       throw new Error(`profile "${profileName}" is not ready: ${blocked[0].reason}`);
@@ -1337,15 +1525,21 @@ export async function askProfile(profileName, prompt, options = {}) {
     code: "FAMILY_NOT_ALLOWED",
   }));
 
+  const fail = (message, code) => Object.assign(new Error(message), { code });
   for (const backend of profile.backends) {
     const model = resolveModel(backend, options.model, env);
     try {
+      const { family, error: familyError } = backendFamily(backend, model, env);
+      if (familyError) throw fail(`configuration error: ${familyError}`, "CONFIG_ERROR");
       let result;
       if (backend.transport === "cli") {
-        if (images.length > 0 && !backend.supportsImages && !backend.imageFlag) {
-          const err = new Error(`CLI backend "${backend.id}" does not accept image attachments`);
-          err.code = "UNSUPPORTED_IMAGES";
-          throw err;
+        if (images.length > 0 && (!backend.supportsImages || !backend.imageFlag)) {
+          throw fail(`CLI backend "${backend.id}" does not accept image attachments`, "UNSUPPORTED_IMAGES");
+        }
+        const binPath = findBinary(backend.command, env);
+        if (binPath && backend.authProbe?.length) {
+          const failure = authProbeFailure(backend, await checkCliAuth(binPath, backend, env, { useCache: true }));
+          if (failure) throw fail(`${failure.reason}; skipped without starting it (setup: ${failure.setup})`, failure.code);
         }
         const confinedImages = images.length ? loadImages(images, { env, cwd: options.cwd }).map((i) => i.path) : [];
         result = await runCliBackend(backend, {
@@ -1387,7 +1581,7 @@ export async function askProfile(profileName, prompt, options = {}) {
         profile: profileName,
         backend: backend.id,
         transport: backend.transport,
-        family: deriveFamily(result.model, backend.family),
+        family,
         model: result.model,
         usage: result.usage,
         text: result.text,
