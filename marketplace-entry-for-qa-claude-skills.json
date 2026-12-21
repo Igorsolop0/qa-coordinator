@@ -1,0 +1,18 @@
+{
+  "name": "qa-claude-skills",
+  "note": "Alternative: add this entry to plugins[] in Igorsolop0/qa-claude-skills/.claude-plugin/marketplace.json and put the plugin under plugins/qa-coordinator in that repo.",
+  "entry": {
+    "name": "qa-coordinator",
+    "source": "./plugins/qa-coordinator",
+    "description": "Multi-model QA coordinator skill + hybrid CLI-subscription & OpenAI-compatible MCP server.",
+    "version": "0.2.0",
+    "category": "qa",
+    "tags": [
+      "playwright",
+      "testing",
+      "qa",
+      "multi-model",
+      "mcp"
+    ]
+  }
+}
