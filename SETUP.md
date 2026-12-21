@@ -1,4 +1,4 @@
-# Setup: qa-coordinator v0.2.0
+# Setup: qa-coordinator v0.3.0
 
 ## Prerequisites
 - Node.js 20+ (tested on Node 22 and 24; zero external npm dependencies).
@@ -97,8 +97,8 @@ The coordinator starts no work until `project_doctor` reports `ok: true`. What t
   ```bash
   QA_COORDINATOR_PROJECT_DIR=/path/to/project claude
   ```
-- **Instruction file:** `AGENTS.md` (or `CLAUDE.md`) in the test folder or the project root, with the sections `Project profile` and `Gate commands` (required), and `Test conventions`, `Skills` and `Boundaries` (recommended). The `qa-skills:pw-project-bootstrap` skill writes it for a new test project.
-- **`qa-coordinator.project.json`** in the project root (a symlink to a file outside it is refused): `allowed_families` (required: which model families may receive project code), `sensitive_terms` (product words that trigger two reviewers), `test_dir` (the test project's subfolder), and profile enablement and model IDs. That file cannot set `command`, `args`, `authProbe`, `base_url`, or `api_key_env`.
+- **Instruction file:** `AGENTS.md` (or `CLAUDE.md`) in the test folder or the project root. `Project profile` and `Gate commands` are recommended, as are `Test conventions`, `Skills` and `Boundaries`. Gate commands may also live in `qa-coordinator.project.json` or `package.json` scripts. The `qa-skills:pw-project-bootstrap` skill writes an instruction file for a new test project.
+- **`qa-coordinator.project.json`** in the project root (a symlink to a file outside it is refused): `allowed_families` (required: which model families may receive project code), `policy_mode` (`unrestricted` or `restricted`), `sensitive_terms`, `test_dir`, `gate_commands`, `lanes`, `risk_tiers`, `required_gates`, `allow_paid_fallback` (default false), and profile enablement and model IDs. That file cannot set `command`, `args`, `authProbe`, `base_url`, or `api_key_env`.
 
 `ask_*` tools write `output_path` only inside `QA_COORDINATOR_RUN_DIR` (default `~/.qa-coordinator-runs`). A `cwd` and image paths must resolve inside the project root or that run directory, and an existing output file or image with more than one hard link is refused. Without a `cwd`, a CLI runs in the project root.
 

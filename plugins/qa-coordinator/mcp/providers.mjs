@@ -1,4 +1,4 @@
-// Hybrid multi-model provider router for qa-coordinator v0.2.0 (zero external dependencies).
+// Hybrid multi-model provider router for qa-coordinator v0.3.0 (zero external dependencies).
 // Transports:
 //   1. "cli"               — invokes official local CLI binaries in a read-only / plan mode
 //   2. "openai-compatible" — standard /chat/completions HTTP adapter
@@ -11,6 +11,9 @@ import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from
 import { fileURLToPath } from "node:url";
 import { closeSync, fstatSync, ftruncateSync, lstatSync, openSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { basename, parse, sep } from "node:path";
+import { parseAuthReport, parseCliOutput } from "./cli-output.mjs";
+import { classifyError, codedError, stopsFailover, withRetries } from "./errors.mjs";
+import { appendTrace } from "./trace.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = resolve(here, "..");
@@ -72,6 +75,19 @@ const BASE_CHILD_ENV = [
   "SSL_CERT_DIR",
 ];
 
+const STRIPPED_SESSION_ENV = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_PID",
+  "CLAUDE_CODE_SSE_PORT",
+  "CLAUDE_AGENT",
+  "CURSOR_TRACE_ID",
+  "CODEX_THREAD_ID",
+];
+
+const PAID_API_KEY_ENV = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"];
+
 const WINDOWS_CHILD_ENV = ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT"];
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
@@ -79,13 +95,14 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 export const CLI_PRESETS = {
   codex: {
     command: "codex",
-    args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+    args: ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
     modelFlag: "-m",
     promptMode: "stdin",
+    imageFlag: "-i",
     loginCommand: "codex login",
     authProbe: ["login", "status"],
     family: "openai",
-    supportsImages: false,
+    supportsImages: true,
     notes: "ChatGPT Plus / Pro subscription via official OpenAI Codex CLI in a read-only sandbox",
   },
   antigravity: {
@@ -106,7 +123,7 @@ export const CLI_PRESETS = {
     command: "gemini",
     // Headless --approval-mode plan auto-exits plan mode into YOLO, so default
     // (deny tools that need approval) is the read-only choice for reviewers.
-    args: ["--approval-mode", "default"],
+    args: ["--approval-mode", "default", "--output-format", "json"],
     modelFlag: "--model",
     promptMode: "stdin",
     loginCommand: "gemini auth login",
@@ -130,14 +147,15 @@ export const CLI_PRESETS = {
       "user",
       "--disable-slash-commands",
       "--output-format",
-      "text",
+      "json",
     ],
     modelFlag: "--model",
     promptMode: "stdin",
     loginCommand: "claude auth login",
-    authProbe: ["auth", "status"],
+    authProbe: ["auth", "status", "--json"],
     family: "anthropic",
-    supportsImages: false,
+    supportsImages: true,
+    imageTransport: "stream-json",
     notes: "Claude Pro / Max subscription via Claude Code CLI in plan mode with tools disabled",
   },
   opencode: {
@@ -161,6 +179,9 @@ export const DEFAULT_CONFIG = {
     timeout_seconds: 300,
     max_calls_per_run: 20,
     max_calls_per_process: 100,
+    allow_paid_fallback: false,
+    retry_backoff_ms: 200,
+    max_retries: 2,
   },
   profiles: {
     gpt: {
@@ -430,7 +451,9 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     authProbe: raw.authProbe || raw.auth_probe || preset?.authProbe || null,
     authProbeKind: raw.authProbeKind || raw.auth_probe_kind || preset?.authProbeKind || "exit",
     imageFlag,
+    imageTransport: raw.imageTransport || raw.image_transport || preset?.imageTransport || null,
     supportsImages: raw.supportsImages ?? raw.supports_images ?? preset?.supportsImages ?? (transport !== "cli" || Boolean(imageFlag)),
+    authMode: raw.auth_mode || raw.authMode || null,
     baseUrl,
     baseUrlEnv,
     apiKeyEnv,
@@ -465,7 +488,19 @@ function normalizeProfile(name, raw) {
 function applyProjectOverride(profiles, override) {
   if (!override || typeof override !== "object") return;
   const source = override.profiles && typeof override.profiles === "object" ? override.profiles : override;
-  const reserved = new Set(["limits", "profiles", "allowed_families", "sensitive_terms", "test_dir"]);
+  const reserved = new Set([
+    "limits",
+    "profiles",
+    "allowed_families",
+    "sensitive_terms",
+    "test_dir",
+    "allow_paid_fallback",
+    "lanes",
+    "risk_tiers",
+    "required_gates",
+    "gate_commands",
+    "policy_mode",
+  ]);
   for (const [name, spec] of Object.entries(source)) {
     if (reserved.has(name) || name.startsWith("$") || name.startsWith("_")) continue;
     if (!spec || typeof spec !== "object" || !Object.hasOwn(profiles, name)) continue;
@@ -740,7 +775,22 @@ export function loadConfig(options = {}) {
     const profileSource = userConfig.profiles && typeof userConfig.profiles === "object"
       ? userConfig.profiles
       : userConfig;
-    const reserved = new Set(["limits", "profiles", "replace_defaults", "replaceDefaults", "allowed_families", "sensitive_terms", "test_dir", "__proto__"]);
+    const reserved = new Set([
+      "limits",
+      "profiles",
+      "replace_defaults",
+      "replaceDefaults",
+      "allowed_families",
+      "sensitive_terms",
+      "test_dir",
+      "allow_paid_fallback",
+      "lanes",
+      "risk_tiers",
+      "required_gates",
+      "gate_commands",
+      "policy_mode",
+      "__proto__",
+    ]);
     for (const [name, def] of Object.entries(profileSource)) {
       if (reserved.has(name) || name.startsWith("$") || name.startsWith("_")) continue;
       const norm = normalizeProfile(name, def);
@@ -754,7 +804,17 @@ export function loadConfig(options = {}) {
   }
 
   const projectPath = resolve(projectDir, PROJECT_OVERRIDE_NAME);
-  const policy = { allowed_families: null, sensitive_terms: null, test_dir: null };
+  const policy = {
+    allowed_families: null,
+    sensitive_terms: null,
+    test_dir: null,
+    allow_paid_fallback: Boolean(limits.allow_paid_fallback),
+    lanes: null,
+    risk_tiers: null,
+    required_gates: null,
+    gate_commands: null,
+    policy_mode: null,
+  };
   let projectReal = null;
   try {
     lstatSync(projectPath);
@@ -781,6 +841,35 @@ export function loadConfig(options = {}) {
     };
     policy.allowed_families = stringList("allowed_families")?.map((family) => family.toLowerCase()) ?? null;
     policy.sensitive_terms = stringList("sensitive_terms");
+    if (Object.hasOwn(project, "allow_paid_fallback")) {
+      if (typeof project.allow_paid_fallback !== "boolean") {
+        throw new Error(`${projectPath}: "allow_paid_fallback" must be a boolean`);
+      }
+      policy.allow_paid_fallback = project.allow_paid_fallback;
+    }
+    if (Object.hasOwn(project, "policy_mode")) {
+      if (project.policy_mode !== "unrestricted" && project.policy_mode !== "restricted") {
+        throw new Error(`${projectPath}: "policy_mode" must be "unrestricted" or "restricted"`);
+      }
+      policy.policy_mode = project.policy_mode;
+    }
+    policy.lanes = stringList("lanes");
+    policy.required_gates = stringList("required_gates");
+    policy.gate_commands = stringList("gate_commands");
+    if (Object.hasOwn(project, "risk_tiers")) {
+      const value = project.risk_tiers;
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(`${projectPath}: "risk_tiers" must be an object of step lists`);
+      }
+      const tiers = {};
+      for (const [tier, steps] of Object.entries(value)) {
+        if (!Array.isArray(steps) || steps.some((step) => typeof step !== "string" || !step.trim())) {
+          throw new Error(`${projectPath}: "risk_tiers.${tier}" must be an array of non-empty strings`);
+        }
+        tiers[tier] = steps.map((step) => step.trim());
+      }
+      policy.risk_tiers = tiers;
+    }
     if (Object.hasOwn(project, "test_dir")) {
       const value = project.test_dir;
       const message = `${projectPath}: "test_dir" must be a relative path inside the project root`;
@@ -869,7 +958,7 @@ function policyDenial(allowed, { family, operator }, subject) {
   return { reason: `${parts.join(" and ")} ${parts.length > 1 ? "are" : "is"} not allowed by ${PROJECT_OVERRIDE_NAME}`, missing };
 }
 
-function scrubbedEnv(env, backend) {
+export function scrubbedEnv(env, backend, options = {}) {
   const out = {};
   const keys = process.platform === "win32" ? [...BASE_CHILD_ENV, ...WINDOWS_CHILD_ENV] : BASE_CHILD_ENV;
   for (const key of keys) {
@@ -881,12 +970,28 @@ function scrubbedEnv(env, backend) {
     const value = envValue(env, key);
     if (value) out[key] = value;
   }
-  if (backend?.preset === "gemini-cli" || backend?.command === "gemini") {
+  for (const key of STRIPPED_SESSION_ENV) delete out[key];
+  const authMode = options.authMode || backend?.authMode || "subscription";
+  const apiKeyMode = authMode === "api_key";
+  if (apiKeyMode && (backend?.preset === "gemini-cli" || backend?.command === "gemini")) {
     for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI"]) {
       const value = envValue(env, key);
       if (value) out[key] = value;
     }
   }
+  if (apiKeyMode && (backend?.preset === "claude" || backend?.command === "claude")) {
+    const value = envValue(env, "ANTHROPIC_API_KEY");
+    if (value) out.ANTHROPIC_API_KEY = value;
+  }
+  if (apiKeyMode && (backend?.preset === "codex" || backend?.command === "codex")) {
+    const value = envValue(env, "OPENAI_API_KEY");
+    if (value) out.OPENAI_API_KEY = value;
+  }
+  if (!apiKeyMode) {
+    for (const key of PAID_API_KEY_ENV) delete out[key];
+  }
+  // Keep HOME as the real home so macOS Keychain subscription login keeps working.
+  // CLAUDE_CONFIG_DIR is forwarded above and never replaces HOME.
   if (!out.HOME) out.HOME = homedir();
   return out;
 }
@@ -987,12 +1092,16 @@ export function clearAuthCache() {
 
 async function runAuthProbe(commandPath, backend, env, timeoutMs) {
   const result = await spawnCaptured(commandPath, backend.authProbe, { env: scrubbedEnv(env, backend), timeoutMs });
-  if (result.error) return { state: "spawn-error", code: result.error.code || result.error.message };
-  if (result.timedOut) return { state: "timeout", timeoutMs };
-  const loggedIn = backend.authProbeKind === "opencode-list"
-    ? result.status === 0 && opencodeLoggedIn(result.stdout)
-    : result.status === 0;
-  return { state: loggedIn ? "signed-in" : "signed-out" };
+  if (result.error) return { state: "spawn-error", code: result.error.code || result.error.message, authMode: "unknown" };
+  if (result.timedOut) return { state: "timeout", timeoutMs, authMode: "unknown" };
+  if (backend.authProbeKind === "opencode-list") {
+    const loggedIn = result.status === 0 && opencodeLoggedIn(result.stdout);
+    const report = parseAuthReport(result.stdout, result.stderr, result.status);
+    return { state: loggedIn ? "signed-in" : "signed-out", authMode: report.authMode };
+  }
+  const report = parseAuthReport(result.stdout, result.stderr, result.status);
+  const loggedIn = report.signedIn;
+  return { state: loggedIn ? "signed-in" : "signed-out", authMode: loggedIn ? report.authMode : "unknown" };
 }
 
 // Auth results live for AUTH_CACHE_TTL_MS, keyed by binary and probe. useCache: false probes again
@@ -1104,6 +1213,8 @@ export async function probeBackend(backend, options = {}) {
         binary: binPath,
         ready: false,
         auth_checked: auth.state === "signed-out",
+        auth_mode: auth.authMode || "unknown",
+        supports_images: Boolean(backend.supportsImages),
         reason: failure.reason,
         setup: failure.setup,
         model,
@@ -1114,6 +1225,8 @@ export async function probeBackend(backend, options = {}) {
       binary: binPath,
       ready: true,
       auth_checked: auth?.state === "signed-in",
+      auth_mode: auth?.authMode || backend.authMode || "unknown",
+      supports_images: Boolean(backend.supportsImages),
       setup: backend.loginCommand || null,
       model,
     };
@@ -1171,7 +1284,14 @@ export async function probeBackend(backend, options = {}) {
     }
   }
 
-  return { ...apiIdentity, requires_key: needsKey, ready: true, model };
+  return {
+    ...apiIdentity,
+    requires_key: needsKey,
+    ready: true,
+    model,
+    auth_mode: needsKey ? "api_key" : "unknown",
+    supports_images: true,
+  };
 }
 
 function applyPolicy(probe, allowed, name) {
@@ -1213,6 +1333,8 @@ export async function status(options = {}) {
       family: active ? active.family : profile.family || backends.find((b) => b.family)?.family || null,
       description: profile.description,
       reason,
+      supports_images: Boolean(active?.supports_images ?? backends.some((b) => b.supports_images)),
+      auth_mode: active?.auth_mode || backends.find((b) => b.auth_mode)?.auth_mode || "unknown",
       backends,
     }];
   }));
@@ -1221,6 +1343,7 @@ export async function status(options = {}) {
     config_source: source,
     project_path,
     policy: config.policy,
+    allow_paid_fallback: Boolean(config.policy.allow_paid_fallback),
     profiles: Object.fromEntries(entries),
   };
 }
@@ -1231,6 +1354,19 @@ const MIME_TYPES = {
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
 };
+
+export function detectImageType(buf) {
+  if (!buf || buf.length < 3) return null;
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return "image/png";
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    return "image/webp";
+  }
+  return null;
+}
 
 function allowedImageRoots(options = {}) {
   const env = options.env || process.env;
@@ -1244,11 +1380,26 @@ function loadImages(images = [], options = {}) {
   const base = options.cwd ? confineWorkingDirectory(options.cwd, env) : projectDirectory(env);
   return images.map((p) => {
     const confined = confinePath(p, roots, { base, env, label: "image path" });
-    const type = MIME_TYPES[extname(confined).toLowerCase()];
-    if (!type) throw new Error(`unsupported image type: ${p}`);
+    const extType = MIME_TYPES[extname(confined).toLowerCase()];
+    if (!extType) throw new Error(`unsupported image type: ${p}`);
     const { data } = readConfinedFile(confined, roots, { env, label: "image path" });
-    return { path: confined, type, data: data.toString("base64") };
+    const magicType = detectImageType(data);
+    if (!magicType) throw new Error(`image magic bytes do not match a supported png/jpg/webp type: ${p}`);
+    if (magicType !== extType) throw new Error(`image magic bytes (${magicType}) do not match the file extension (${extType}): ${p}`);
+    return { path: confined, type: magicType, data: data.toString("base64") };
   });
+}
+
+function claudeImageStdin(prompt, system, images) {
+  const text = system ? `<system>\n${system}\n</system>\n\n${prompt}` : prompt;
+  const content = [{ type: "text", text }];
+  for (const image of images) {
+    content.push({
+      type: "image",
+      source: { type: "base64", media_type: image.type, data: image.data },
+    });
+  }
+  return `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
 }
 
 export function buildCliInvocation(backend, { prompt, system, model, images = [] }) {
@@ -1257,6 +1408,9 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
   if (system && !usesSystemFlag && !(backend.args || []).some((a) => a.includes("{{system}}"))) {
     effectivePrompt = `<system>\n${system}\n</system>\n\n${prompt}`;
   }
+
+  const loadedImages = images.map((image) => (typeof image === "string" ? { path: image } : image));
+  const useClaudeStream = loadedImages.length > 0 && (backend.imageTransport === "stream-json" || backend.preset === "claude");
 
   const templateArgs = backend.args ? [...backend.args] : [];
   let substitutedPrompt = false;
@@ -1279,6 +1433,12 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
     expandedArgs.push(rawArg.replaceAll("{{model}}", model || ""));
   }
 
+  if (useClaudeStream) {
+    const formatIdx = expandedArgs.indexOf("--output-format");
+    if (formatIdx >= 0) expandedArgs.splice(formatIdx, 0, "--input-format", "stream-json");
+    else expandedArgs.push("--input-format", "stream-json", "--output-format", "json");
+  }
+
   const prefixArgs = [];
   if (model && backend.modelFlag && !templateArgs.some((a) => a.includes("{{model}}"))) {
     prefixArgs.push(backend.modelFlag, model);
@@ -1286,8 +1446,8 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
   if (usesSystemFlag) {
     prefixArgs.push(backend.systemFlag, system);
   }
-  if (images.length && backend.imageFlag) {
-    for (const image of images) prefixArgs.push(backend.imageFlag, image);
+  if (loadedImages.length && backend.imageFlag && !useClaudeStream) {
+    for (const image of loadedImages) prefixArgs.push(backend.imageFlag, image.path);
   }
 
   let finalArgs;
@@ -1298,7 +1458,9 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
   }
 
   let stdinData = null;
-  if (backend.promptMode === "stdin") {
+  if (useClaudeStream) {
+    stdinData = claudeImageStdin(prompt, system, loadedImages);
+  } else if (backend.promptMode === "stdin") {
     stdinData = effectivePrompt;
   } else if (!substitutedPrompt) {
     finalArgs.push("--", effectivePrompt);
@@ -1307,14 +1469,14 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
   return { command: backend.command, args: finalArgs, stdinData };
 }
 
-function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, images = [] }) {
+function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, images = [], authMode }) {
   const binPath = findBinary(backend.command, env);
   if (!binPath) {
-    throw new Error(`CLI binary "${backend.command}" not found in PATH (setup: ${backend.loginCommand || "install CLI"})`);
+    throw codedError(`CLI binary "${backend.command}" not found in PATH (setup: ${backend.loginCommand || "install CLI"})`, "CONFIG_ERROR");
   }
 
   const { args, stdinData } = buildCliInvocation(backend, { prompt, system, model, images });
-  const childEnv = scrubbedEnv(env, backend);
+  const childEnv = scrubbedEnv(env, backend, { authMode: authMode || backend.authMode || "subscription" });
 
   return new Promise((resolvePromise, rejectPromise) => {
     let stdout = "";
@@ -1336,13 +1498,13 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (err) {
-      rejectPromise(new Error(`failed to spawn "${backend.command}": ${err.message}`));
+      rejectPromise(codedError(`failed to spawn "${backend.command}": ${err.message}`, "TRANSIENT_NETWORK"));
       return;
     }
 
     timer = setTimeout(() => {
       terminate(child);
-      settle(rejectPromise, new Error(`CLI "${backend.command}" timed out after ${Math.round(timeoutMs / 1000)}s`));
+      settle(rejectPromise, codedError(`CLI "${backend.command}" timed out after ${Math.round(timeoutMs / 1000)}s`, "TRANSIENT_NETWORK"));
     }, timeoutMs);
 
     child.stdout.setEncoding("utf8");
@@ -1351,7 +1513,7 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
       if (settled) return;
       if (stdout.length + chunk.length > MAX_STDOUT_BYTES) {
         terminate(child);
-        settle(rejectPromise, new Error(`CLI "${backend.command}" exceeded the stdout buffer cap`));
+        settle(rejectPromise, codedError(`CLI "${backend.command}" exceeded the stdout buffer cap`, "CONFIG_ERROR"));
         return;
       }
       stdout += chunk;
@@ -1364,26 +1526,30 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
     child.stdin.on("error", () => {});
 
     child.on("error", (err) => {
-      settle(rejectPromise, new Error(`failed to spawn "${backend.command}": ${err.message}`));
+      settle(rejectPromise, codedError(`failed to spawn "${backend.command}": ${err.message}`, classifyError(err) || "TRANSIENT_NETWORK"));
     });
 
     child.on("close", (code, signal) => {
       if (settled) return;
       if (code !== 0) {
         const snippet = redactSecrets((stderr || stdout).trim(), env).slice(0, 400);
-        return settle(
-          rejectPromise,
-          new Error(`CLI "${backend.command}" exited with code ${code}${signal ? ` (signal ${signal})` : ""}${snippet ? `: ${snippet}` : ""}`),
-        );
+        const message = `CLI "${backend.command}" exited with code ${code}${signal ? ` (signal ${signal})` : ""}${snippet ? `: ${snippet}` : ""}`;
+        const err = new Error(message);
+        err.code = classifyError(err);
+        return settle(rejectPromise, err);
       }
-      const text = stdout.trim();
+      const parsed = parseCliOutput(stdout);
+      const text = parsed.text;
       if (!text) {
-        return settle(rejectPromise, new Error(`CLI "${backend.command}" returned empty output`));
+        return settle(rejectPromise, codedError(`CLI "${backend.command}" returned empty output`, "TRANSIENT_NETWORK"));
       }
+      const usage = { ...parsed.usage };
+      if (parsed.cost !== undefined) usage.cost = parsed.cost;
+      if (parsed.duration_ms !== undefined) usage.duration_ms = parsed.duration_ms;
       settle(resolvePromise, {
         text,
-        model: model || `${backend.preset || backend.command}-default`,
-        usage: {},
+        model: parsed.model || model || `${backend.preset || backend.command}-default`,
+        usage,
       });
     });
 
@@ -1443,7 +1609,7 @@ async function runOpenAiCompatibleBackend(backend, { prompt, system, model, imag
     const body = await res.json().catch(() => null);
     if (!res.ok) {
       const authHint = [401, 403].includes(res.status) ? " (check the API key)" : "";
-      throw new Error(`${backend.id} returned HTTP ${res.status}${authHint}`);
+      throw codedError(`${backend.id} returned HTTP ${res.status}${authHint}`, classifyError({ httpStatus: res.status, message: `HTTP ${res.status}` }), { httpStatus: res.status });
     }
     const rawContent = body?.choices?.[0]?.message?.content;
     const text = Array.isArray(rawContent)
@@ -1459,8 +1625,8 @@ async function runOpenAiCompatibleBackend(backend, { prompt, system, model, imag
       usage: { input: u.prompt_tokens, output: u.completion_tokens },
     };
   } catch (e) {
-    if (e?.name === "AbortError") throw new Error(`${backend.id} timed out after ${Math.round(timeoutMs / 1000)}s`);
-    if (e instanceof TypeError) throw new Error(`${backend.id} request failed (network)`);
+    if (e?.name === "AbortError") throw codedError(`${backend.id} timed out after ${Math.round(timeoutMs / 1000)}s`, "TRANSIENT_NETWORK");
+    if (e instanceof TypeError) throw codedError(`${backend.id} request failed (network)`, "TRANSIENT_NETWORK");
     throw e;
   } finally {
     clearTimeout(timer);
@@ -1496,7 +1662,7 @@ async function runGeminiApiBackend(backend, { prompt, system, model, images, max
     const body = await res.json().catch(() => null);
     if (!res.ok) {
       const authHint = [401, 403].includes(res.status) ? " (check the API key)" : "";
-      throw new Error(`${backend.id} returned HTTP ${res.status}${authHint}`);
+      throw codedError(`${backend.id} returned HTTP ${res.status}${authHint}`, classifyError({ httpStatus: res.status, message: `HTTP ${res.status}` }), { httpStatus: res.status });
     }
     const text = (body?.candidates?.[0]?.content?.parts || [])
       .filter((p) => !p.thought)
@@ -1511,12 +1677,18 @@ async function runGeminiApiBackend(backend, { prompt, system, model, images, max
       usage: { input: u.promptTokenCount, output: u.candidatesTokenCount },
     };
   } catch (e) {
-    if (e?.name === "AbortError") throw new Error(`${backend.id} timed out after ${Math.round(timeoutMs / 1000)}s`);
-    if (e instanceof TypeError) throw new Error(`${backend.id} request failed (network)`);
+    if (e?.name === "AbortError") throw codedError(`${backend.id} timed out after ${Math.round(timeoutMs / 1000)}s`, "TRANSIENT_NETWORK");
+    if (e instanceof TypeError) throw codedError(`${backend.id} request failed (network)`, "TRANSIENT_NETWORK");
     throw e;
   } finally {
     clearTimeout(timer);
   }
+}
+
+function isPaidBackend(backend) {
+  if (backend.transport === "cli") return false;
+  if (backend.requiresKey === false) return false;
+  return true;
 }
 
 export async function askProfile(profileName, prompt, options = {}) {
@@ -1550,6 +1722,10 @@ export async function askProfile(profileName, prompt, options = {}) {
   const timeoutMs = options.timeoutMs || (limits.timeout_seconds || 300) * 1000;
   const maxOut = options.maxOutputTokens || limits.max_output_tokens || 8000;
   const images = Array.isArray(options.images) ? options.images : [];
+  const allowPaid = options.allowPaidFallback ?? config.policy.allow_paid_fallback ?? Boolean(limits.allow_paid_fallback);
+  const retries = options.maxRetries ?? limits.max_retries ?? 2;
+  const backoffMs = options.retryBackoffMs ?? limits.retry_backoff_ms ?? 200;
+  const hasUnpaid = profile.backends.some((backend) => !isPaidBackend(backend));
   const errors = blocked.map(({ backend, reason }) => ({
     backend: backend.id,
     transport: backend.transport,
@@ -1558,57 +1734,94 @@ export async function askProfile(profileName, prompt, options = {}) {
   }));
 
   const fail = (message, code) => Object.assign(new Error(message), { code });
+  const started = Date.now();
+  const trace = async (record) => {
+    if (!options.runId) return;
+    try {
+      await appendTrace(record, { env, runId: options.runId });
+    } catch {
+      // Tracing must never hide the model result or the original error.
+    }
+  };
+
   for (const backend of profile.backends) {
     const model = resolveModel(backend, options.model, env);
+    if (isPaidBackend(backend) && hasUnpaid && !allowPaid) {
+      errors.push({
+        backend: backend.id,
+        transport: backend.transport,
+        error: `paid API fallback is disabled for "${backend.id}"; set allow_paid_fallback to true to opt in`,
+        code: "PAID_FALLBACK_DISABLED",
+      });
+      continue;
+    }
     try {
       const { family, error: familyError } = backendFamily(backend, model, env);
       if (familyError) throw fail(`configuration error: ${familyError}`, "CONFIG_ERROR");
-      let result;
-      if (backend.transport === "cli") {
-        if (images.length > 0 && (!backend.supportsImages || !backend.imageFlag)) {
-          throw fail(`CLI backend "${backend.id}" does not accept image attachments`, "UNSUPPORTED_IMAGES");
+      let authMode = backend.transport === "cli" ? (backend.authMode || "unknown") : (backend.requiresKey === false ? "unknown" : "api_key");
+      const result = await withRetries(async () => {
+        if (backend.transport === "cli") {
+          const canCliImages = backend.supportsImages && (backend.imageFlag || backend.imageTransport === "stream-json" || backend.preset === "claude");
+          if (images.length > 0 && !canCliImages) {
+            throw fail(`CLI backend "${backend.id}" does not accept image attachments`, "UNSUPPORTED_IMAGES");
+          }
+          const binPath = findBinary(backend.command, env);
+          if (binPath && backend.authProbe?.length) {
+            const auth = await checkCliAuth(binPath, backend, env, { useCache: true });
+            if (auth.authMode && auth.authMode !== "unknown") authMode = auth.authMode;
+            const failure = authProbeFailure(backend, auth);
+            if (failure) throw fail(`${failure.reason}; skipped without starting it (setup: ${failure.setup})`, failure.code);
+          }
+          const loadedImages = images.length ? loadImages(images, { env, cwd }) : [];
+          return runCliBackend(backend, {
+            prompt,
+            system: options.system,
+            model,
+            timeoutMs,
+            cwd,
+            env,
+            images: loadedImages,
+            authMode,
+          });
         }
-        const binPath = findBinary(backend.command, env);
-        if (binPath && backend.authProbe?.length) {
-          const failure = authProbeFailure(backend, await checkCliAuth(binPath, backend, env, { useCache: true }));
-          if (failure) throw fail(`${failure.reason}; skipped without starting it (setup: ${failure.setup})`, failure.code);
+        if (backend.transport === "openai-compatible") {
+          return runOpenAiCompatibleBackend(backend, {
+            prompt,
+            system: options.system,
+            model,
+            images,
+            maxOut,
+            timeoutMs,
+            env,
+            cwd,
+          });
         }
-        const confinedImages = images.length ? loadImages(images, { env, cwd }).map((i) => i.path) : [];
-        result = await runCliBackend(backend, {
-          prompt,
-          system: options.system,
-          model,
-          timeoutMs,
-          cwd,
-          env,
-          images: confinedImages,
-        });
-      } else if (backend.transport === "openai-compatible") {
-        result = await runOpenAiCompatibleBackend(backend, {
-          prompt,
-          system: options.system,
-          model,
-          images,
-          maxOut,
-          timeoutMs,
-          env,
-          cwd,
-        });
-      } else if (backend.transport === "gemini-api") {
-        result = await runGeminiApiBackend(backend, {
-          prompt,
-          system: options.system,
-          model,
-          images,
-          maxOut,
-          timeoutMs,
-          env,
-          cwd,
-        });
-      } else {
-        throw new Error(`unsupported transport "${backend.transport}"`);
-      }
+        if (backend.transport === "gemini-api") {
+          return runGeminiApiBackend(backend, {
+            prompt,
+            system: options.system,
+            model,
+            images,
+            maxOut,
+            timeoutMs,
+            env,
+            cwd,
+          });
+        }
+        throw fail(`unsupported transport "${backend.transport}"`, "CONFIG_ERROR");
+      }, { retries, backoffMs, sleep: options.sleep });
 
+      const duration = Date.now() - started;
+      await trace({
+        profile: profileName,
+        backend: backend.id,
+        model: result.model,
+        auth_mode: authMode,
+        duration_ms: duration,
+        status: "ok",
+        error_code: null,
+        usage: result.usage,
+      });
       return {
         profile: profileName,
         backend: backend.id,
@@ -1616,15 +1829,41 @@ export async function askProfile(profileName, prompt, options = {}) {
         family,
         model: result.model,
         usage: result.usage,
+        auth_mode: authMode,
+        duration_ms: duration,
         text: result.text,
         fallback_errors: errors,
       };
     } catch (err) {
-      errors.push({ backend: backend.id, transport: backend.transport, error: err.message, code: err.code || null });
+      const code = err.code || classifyError(err) || null;
+      errors.push({ backend: backend.id, transport: backend.transport, error: err.message, code });
+      if (stopsFailover(code)) {
+        await trace({
+          profile: profileName,
+          backend: backend.id,
+          model,
+          auth_mode: backend.authMode || null,
+          duration_ms: Date.now() - started,
+          status: "error",
+          error_code: code,
+          usage: {},
+        });
+        throw fail(`profile "${profileName}" stopped: ${err.message}`, code);
+      }
     }
   }
 
   const summary = errors.map((e) => `[${e.backend}/${e.transport}] ${e.error}`).join("; ");
+  await trace({
+    profile: profileName,
+    backend: errors.at(-1)?.backend || null,
+    model: null,
+    auth_mode: null,
+    duration_ms: Date.now() - started,
+    status: "error",
+    error_code: errors.at(-1)?.code || null,
+    usage: {},
+  });
   throw new Error(`all backends failed for profile "${profileName}": ${summary}`);
 }
 

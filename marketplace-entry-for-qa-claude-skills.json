@@ -4,8 +4,8 @@
   "entry": {
     "name": "qa-coordinator",
     "source": "./plugins/qa-coordinator",
-    "description": "Multi-model QA coordinator skill + hybrid CLI-subscription & OpenAI-compatible MCP server.",
-    "version": "0.2.0",
+    "description": "Harness-agnostic QA verification sidecar with subscription-aware model routing and a QA Gate Ledger.",
+    "version": "0.3.0",
     "category": "qa",
     "tags": [
       "playwright",

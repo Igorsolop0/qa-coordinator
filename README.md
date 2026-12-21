@@ -1,16 +1,17 @@
 # qa-coordinator
 
-Multi-model QA coordinator plugin and zero-dependency local stdio MCP server for Claude Code.
+Harness-agnostic QA verification sidecar and zero-dependency local stdio MCP server. It plugs into Claude Code, T3 Code, Cursor, Codex, or CI without taking over the repository's existing orchestrator.
 
-Built to sit on top of [`qa-skills`](https://github.com/Igorsolop0/qa-claude-skills) for Playwright API and E2E workflows. Before a run starts, `project_doctor` checks that the project has stated what the run needs. Then a `qa-skills:*` skill writes the tests, models from other families review them and read them for blind spots, and a deterministic gate built from the project's own commands decides.
+Built to sit beside [`qa-skills`](https://github.com/Igorsolop0/qa-claude-skills) for Playwright API and E2E workflows. Before a run starts, `project_doctor` checks that the project has stated what the run needs. Subscription CLIs are preferred over paid API keys, and a QA Gate Ledger records every required step.
 
-## Features (v0.2.0)
+## Features (v0.3.0)
 
-- **Project check first:** `project_doctor` reads the project's instruction file and `qa-coordinator.project.json`. A missing required item stops the run before any model sees project code, with a fix for each item.
-- **CLI subscriptions:** reuse existing logins of the official CLIs (`codex`, `agy`, `gemini`, `claude`, `opencode`) in read-only or plan mode. No API keys or OAuth shims needed.
+- **Project check first:** `project_doctor` reads the project's instruction file and `qa-coordinator.project.json`. A missing required item stops the run before any model sees project code, with a fix for each item. Exact `AGENTS.md` headings are recommended, so other harnesses can pass.
+- **CLI subscriptions:** reuse existing logins of the official CLIs (`codex`, `agy`, `gemini`, `claude`, `opencode`) in read-only or plan mode. Auth probes report `subscription`, `api_key`, `cloud` or `unknown`. Paid API keys are not injected into subscription CLIs.
 - **OpenAI-compatible and Gemini APIs:** DeepSeek, Z.AI / GLM, OpenRouter, xAI, OpenAI, Google AI Studio, and keyless local Ollama. Base URLs and env vars are in [SETUP.md](./SETUP.md).
-- **Per-profile fallback chains:** e.g. `gpt` tries the `codex` CLI first and falls back to `OPENAI_API_KEY`; `gemini` tries `agy`, then the `gemini` CLI, then `GEMINI_API_KEY`.
-- **Model policy per project:** `allowed_families` in the project file decides which model families may receive project code; the server refuses the others.
+- **No silent paid fallback:** `allow_paid_fallback` defaults to false. A CLI miss or unsupported image does not spill onto a paid API unless the project opts in.
+- **Model policy per project:** `allowed_families` in the project file decides which model families may receive project code; the server refuses the others. First-run setup can record an unrestricted or restricted policy.
+- **QA Gate Ledger:** `qa_gate_start`, `qa_record_evidence`, `qa_verify_step`, `qa_cross_review` and `qa_gate_finalize` write `.qa-runs/<run-id>/qa-ledger.json` and `trace.jsonl`.
 - **QA routing and governance built in:**
   - Completion lines (`<LANE>-READY`, `CHECK-READY`, `REVIEW-READY`, `BIAS-READY`, `DIAGNOSIS-READY`)
   - `frequency × severity` scoring (blocking threshold **15**)
@@ -28,6 +29,11 @@ Built to sit on top of [`qa-skills`](https://github.com/Igorsolop0/qa-claude-ski
 | `ask_model` | Report-only call to any configured profile (`gpt`, `gemini`, `deepseek`, `glm`, `claude`, `opencode`, `ollama`, etc.) |
 | `ask_gpt` | Backwards-compatible alias for `ask_model(profile: "gpt")` |
 | `ask_gemini` | Backwards-compatible alias for `ask_model(profile: "gemini")` |
+| `qa_gate_start` | Initialize `.qa-runs/<run-id>/qa-ledger.json` with the required steps for the risk tier |
+| `qa_record_evidence` | Record command, SHA, exit code, artifacts and open/fixed findings for one step |
+| `qa_verify_step` | Deterministic checks, including red-run assertion failures and green-run HEAD/frozen tests |
+| `qa_cross_review` | Independent `ask_model` review recorded with real usage into the ledger and `trace.jsonl` |
+| `qa_gate_finalize` | Machine-readable `PASS` or `BLOCKED` verdict listing missing, unverified or unfixed steps |
 
 ## What the project must provide
 
@@ -46,8 +52,8 @@ QA_COORDINATOR_PROJECT_DIR=/path/to/project claude
 | Check | Severity | Passes when |
 |---|---|---|
 | `instructions` | required | `AGENTS.md` or `CLAUDE.md` exists |
-| `project-profile` | required | the instruction file has a `Project profile` heading |
-| `gate-commands` | required | a `Gate commands` heading whose section holds at least one inline code span or a fenced block that is not empty |
+| `project-profile` | recommended | the instruction file has a `Project profile` heading |
+| `gate-commands` | recommended | a `Gate commands` heading with commands, `gate_commands` in the project file, or `package.json` scripts |
 | `model-policy` | required | `allowed_families` is a non-empty array in the project file |
 | `ready-profile` | required | at least one profile is ready after the allowlist |
 | `test-conventions` | recommended | a `Test conventions` heading |
@@ -67,8 +73,11 @@ Without an instruction file, the quickest fix is the `qa-skills:pw-project-boots
 ```json
 {
   "allowed_families": ["openai", "google"],
+  "policy_mode": "restricted",
   "sensitive_terms": ["voucher", "loyalty points"],
   "test_dir": "qa",
+  "gate_commands": ["npm run lint", "npm test"],
+  "allow_paid_fallback": false,
   "profiles": {
     "ollama": { "enabled": false }
   }

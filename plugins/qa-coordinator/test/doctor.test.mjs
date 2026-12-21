@@ -174,8 +174,10 @@ test("doctor on an empty project reports every required gap with a fix", async (
     assert.equal(report.instruction_file, null);
     assert.equal(report.ok, false);
     assert.deepEqual(report.checks.map((c) => c.id), CHECK_IDS);
-    assert.deepEqual(report.missing_required, ["instructions", "project-profile", "gate-commands", "model-policy"]);
+    assert.deepEqual(report.missing_required, ["instructions", "model-policy"]);
     assert.deepEqual(report.missing_recommended, [
+      "project-profile",
+      "gate-commands",
       "test-conventions",
       "skills-table",
       "boundaries",
@@ -185,6 +187,8 @@ test("doctor on an empty project reports every required gap with a fix", async (
       "api-spec",
       "dual-review",
     ]);
+    assert.equal(byId(report)["project-profile"].severity, "recommended");
+    assert.equal(byId(report)["gate-commands"].severity, "recommended");
 
     const checks = byId(report);
     assert.equal(checks["ready-profile"].status, "ok");
@@ -369,11 +373,10 @@ test("project policy keys load, validate their types, and are never profiles", a
     });
     const loaded = loadConfig({ env: box.env });
     assert.equal(loaded.project_path, projectFile);
-    assert.deepEqual(loaded.config.policy, {
-      allowed_families: ["openai", "google"],
-      sensitive_terms: ["bonus", "loyalty points"],
-      test_dir: "qa",
-    });
+    assert.equal(loaded.config.policy.allowed_families.join(","), "openai,google");
+    assert.deepEqual(loaded.config.policy.sensitive_terms, ["bonus", "loyalty points"]);
+    assert.equal(loaded.config.policy.test_dir, "qa");
+    assert.equal(loaded.config.policy.allow_paid_fallback, false);
     assert.deepEqual(Object.keys(loaded.config.profiles), ["gpt", "gemini"]);
     assert.equal(loaded.config.profiles.gpt.backends[0].model, "gpt-custom");
 
@@ -399,11 +402,16 @@ test("project policy keys load, validate their types, and are never profiles", a
     const safe = loadConfig({ env: box.env });
     assert.deepEqual(Object.keys(safe.config.profiles), ["gpt", "gemini"]);
     assert.equal(Object.getPrototypeOf(safe.config.profiles), Object.prototype);
-    assert.deepEqual(safe.config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null });
+    assert.equal(safe.config.policy.allowed_families, null);
+    assert.equal(safe.config.policy.sensitive_terms, null);
+    assert.equal(safe.config.policy.test_dir, null);
     await assert.rejects(() => askProfile("toString", "hi", { env: box.env }), /unknown profile "toString"/);
 
     rmSync(projectFile);
-    assert.deepEqual(loadConfig({ env: box.env }).config.policy, { allowed_families: null, sensitive_terms: null, test_dir: null });
+    const cleared = loadConfig({ env: box.env }).config.policy;
+    assert.equal(cleared.allowed_families, null);
+    assert.equal(cleared.sensitive_terms, null);
+    assert.equal(cleared.test_dir, null);
   } finally {
     box.cleanup();
   }

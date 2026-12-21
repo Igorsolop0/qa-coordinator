@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// qa-coordinator MCP server v0.2.0 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
-// Tools: coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini.
+// qa-coordinator MCP server v0.3.0 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
+// Tools: coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini, and the QA Gate Ledger.
 // All ask_* calls are report-only: reviewers return findings and never edit project files.
 
 import { createInterface } from "node:readline";
@@ -17,8 +17,9 @@ import {
   writeRunOutput,
 } from "./providers.mjs";
 import { runDoctor } from "./doctor.mjs";
+import { qaCrossReview, qaGateFinalize, qaGateStart, qaRecordEvidence, qaVerifyStep } from "./ledger.mjs";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
@@ -153,7 +154,7 @@ const tools = [
   },
   {
     name: "coordinator_status",
-    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, API key env presence, the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
+    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, auth_mode (subscription, api_key, cloud, unknown), supports_images, API key env presence, the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports allow_paid_fallback, the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
     inputSchema: {
       type: "object",
       properties: {
@@ -193,7 +194,7 @@ const tools = [
   },
   {
     name: "ask_model",
-    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back.",
+    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama). Subscription CLIs are preferred; paid API fallback stays off unless allow_paid_fallback is true. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. When run_id is set, a trace.jsonl record is appended under .qa-runs/<run_id>/.",
     inputSchema: {
       type: "object",
       properties: {
@@ -246,6 +247,86 @@ const tools = [
       required: ["prompt"],
     },
   },
+  {
+    name: "qa_gate_start",
+    description: "Initialize .qa-runs/<run-id>/qa-ledger.json with the required QA steps for the risk tier. Path-confined to the project root.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string", description: "Short run identifier used as the ledger folder name." },
+        ticket: { type: "string", description: "Ticket, issue or goal this run verifies." },
+        risk_tier: { type: "string", description: "low, medium or high; selects required steps from qa-coordinator.project.json or the defaults." },
+        lanes: { type: "array", items: { type: "string" }, description: "QA lanes in scope for this run." },
+        frozen_baseline_sha: { type: "string", description: "Optional baseline commit whose frozen test files must not be weakened." },
+        frozen_test_files: { type: "array", items: { type: "string" }, description: "Optional test files frozen at the baseline SHA." },
+      },
+      required: ["run_id"],
+    },
+  },
+  {
+    name: "qa_record_evidence",
+    description: "Record verifiable execution evidence and open/fixed findings for one ledger step.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string" },
+        step: { type: "string" },
+        status: { type: "string" },
+        commit_sha: { type: "string" },
+        command: { type: "string" },
+        exit_code: { type: "number" },
+        artifacts: { type: "array", items: { type: "string" } },
+        findings: { type: "array", items: { type: "object" } },
+        output: { type: "string", description: "Command output used later by qa_verify_step." },
+      },
+      required: ["run_id", "step"],
+    },
+  },
+  {
+    name: "qa_verify_step",
+    description: "Deterministic checks for a ledger step. verify_red requires an assertion failure rather than 401/403/timeout/setup crash. verify_green requires a passing run on current HEAD and unweakened frozen tests.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string" },
+        step: { type: "string" },
+        status: { type: "string" },
+        commit_sha: { type: "string" },
+        command: { type: "string" },
+        exit_code: { type: "number" },
+        output: { type: "string" },
+      },
+      required: ["run_id", "step"],
+    },
+  },
+  {
+    name: "qa_cross_review",
+    description: "Route an independent reviewer, call ask_model, and record findings plus real usage into qa-ledger.json and trace.jsonl.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string" },
+        profile: { type: "string" },
+        prompt: { type: "string" },
+        lane: { type: "string" },
+        description: { type: "string" },
+        author_profile: { type: "string" },
+        findings: { type: "array", items: { type: "object" } },
+      },
+      required: ["run_id"],
+    },
+  },
+  {
+    name: "qa_gate_finalize",
+    description: "Return PASS or BLOCKED with every missing, unverified or unfixed step. Does not edit project files.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string" },
+      },
+      required: ["run_id"],
+    },
+  },
 ];
 
 function saveOutput(outputPath, text) {
@@ -280,6 +361,7 @@ async function handleAsk(profile, args) {
       timeoutMs: args.timeout_ms,
       cwd,
       images: args.images || [],
+      runId: typeof args.run_id === "string" && args.run_id.trim() ? args.run_id.trim() : null,
     });
   } catch (err) {
     processCalls -= 1;
@@ -297,6 +379,8 @@ async function handleAsk(profile, args) {
     family: r.family,
     model: r.model,
     usage: r.usage,
+    auth_mode: r.auth_mode,
+    duration_ms: r.duration_ms,
     saved_to: savedTo,
     fallback_errors: r.fallback_errors,
     text: r.text,
@@ -433,6 +517,17 @@ export async function callTool(name, args = {}) {
   }
   if (name === "ask_gpt") return handleAsk("gpt", args);
   if (name === "ask_gemini") return handleAsk("gemini", args);
+
+  if (name === "qa_gate_start") return qaGateStart(args);
+  if (name === "qa_record_evidence") return qaRecordEvidence(args);
+  if (name === "qa_verify_step") return qaVerifyStep(args);
+  if (name === "qa_cross_review") {
+    return qaCrossReview(args, {
+      route: (routeArgs) => callTool("route_qa_task", routeArgs),
+      ask: (profile, askArgs) => handleAsk(profile, askArgs),
+    });
+  }
+  if (name === "qa_gate_finalize") return qaGateFinalize(args);
 
   throw new Error(`unknown tool ${name}`);
 }

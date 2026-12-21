@@ -1,4 +1,4 @@
-# Model routing for QA lanes (v0.2.0)
+# Model routing for QA lanes (v0.3.0)
 
 `qa-coordinator` separates **who writes** from **who reviews** and **who reads for blind spots**.
 The MCP server's `route_qa_task` picks ready profiles by model family, from what
@@ -94,10 +94,10 @@ The server runs these; the skill never calls a model CLI itself.
 
 | Profile / preset | CLI binary | Family | Auth probe | Headless invocation |
 |---|---|---|---|---|
-| `gpt` (`codex`) | `codex` | `openai` | `codex login status` | `codex exec --ephemeral --sandbox read-only --skip-git-repo-check -` (prompt via stdin) |
+| `gpt` (`codex`) | `codex` | `openai` | `codex login status` | `codex exec --json --ephemeral --sandbox read-only --skip-git-repo-check -` (prompt via stdin; images via `-i`) |
 | `gemini` (`antigravity`) | `agy` | gateway, operator `google`; `google` without a model | `agy login --status` | prompt on stdin, `--mode plan --sandbox --disable-slash-commands --output-format text` |
-| `gemini` (`gemini-cli`) | `gemini` | `google` | `gemini auth status` | prompt on stdin, `--approval-mode default` (headless plan mode can exit into YOLO, so it is not used) |
-| `claude` (`claude`) | `claude` | `anthropic` | `claude auth status` | `claude -p --permission-mode plan --tools "" --strict-mcp-config --setting-sources user --disable-slash-commands --output-format text` (prompt on stdin, without `--bare`, so the project's MCP servers, hooks, settings and commands stay out) |
+| `gemini` (`gemini-cli`) | `gemini` | `google` | `gemini auth status` | prompt on stdin, `--approval-mode default --output-format json` (headless plan mode can exit into YOLO, so it is not used) |
+| `claude` (`claude`) | `claude` | `anthropic` | `claude auth status --json` | `claude -p --permission-mode plan --tools "" --strict-mcp-config --setting-sources user --disable-slash-commands --output-format json` (prompt on stdin; images via `--input-format stream-json`) |
 | `opencode` (`opencode`) | `opencode` | gateway, no operator; unknown without a model | `opencode auth list --format json` | `opencode run --archived --agent plan` (prompt on stdin; images via `--file`) |
 
 The system text of a call goes into the stdin prompt for every preset, never on the command line.
@@ -110,8 +110,9 @@ probes again; `route_qa_task`, `project_doctor` and `ask_*` reuse a result for u
 `ask_*` skips a CLI whose probe says it is signed out, so the fallback chain moves on instead of
 waiting for an interactive login.
 
-A CLI backend attaches images only when it has both `supportsImages` and an `imageFlag`; any
-other CLI backend fails that call so the fallback chain can reach an image-capable API.
+A CLI backend attaches images when it supports them (`codex -i`, Claude stream-json image blocks,
+or an `imageFlag`). Paid API fallback stays off unless `allow_paid_fallback` is true, so an
+unsupported image does not silently spend a paid key.
 
 ### OpenAI-compatible and Gemini APIs
 

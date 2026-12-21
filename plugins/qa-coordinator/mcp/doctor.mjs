@@ -16,8 +16,8 @@ import {
 const PLAYWRIGHT_CONFIGS = ["ts", "mts", "js", "mjs", "cjs"].map((ext) => `playwright.config.${ext}`);
 
 const SECTIONS = [
-  { id: "project-profile", title: "Project profile section", severity: "required", heading: "Project profile", hint: "what is tested, environments, auth, test users and the API description" },
-  { id: "gate-commands", title: "Gate commands section", severity: "required", heading: "Gate commands", hint: "the lint, typecheck and test commands in backticks or a fenced block" },
+  { id: "project-profile", title: "Project profile section", severity: "recommended", heading: "Project profile", hint: "what is tested, environments, auth, test users and the API description" },
+  { id: "gate-commands", title: "Gate commands section", severity: "recommended", heading: "Gate commands", hint: "the lint, typecheck and test commands in backticks or a fenced block" },
   { id: "test-conventions", title: "Test conventions section", severity: "recommended", heading: "Test conventions", hint: "layout, naming, fixtures, tags and test data rules" },
   { id: "skills-table", title: "Skills section", severity: "recommended", heading: "Skills", hint: "a table of which qa-skills:* skill handles which task" },
   { id: "boundaries", title: "Boundaries section", severity: "recommended", heading: "Boundaries", hint: "what agents must not edit, run or send" },
@@ -367,6 +367,35 @@ export async function runDoctor(options = {}) {
       const hit = hits.find((h) => h.hasCode) || hits[0];
       const detail = `found "${"#".repeat(hit.level)} ${hit.title}" in ${hit.path}${section.id === "gate-commands" ? " with commands" : ""}`;
       checks[section.id] = check(section.id, section.title, section.severity, "ok", detail);
+    }
+  }
+
+  if (checks["gate-commands"]?.status !== "ok" && Array.isArray(policy?.gate_commands) && policy.gate_commands.length) {
+    checks["gate-commands"] = check(
+      "gate-commands",
+      "Gate commands section",
+      "recommended",
+      "ok",
+      `gate_commands listed in ${projectFile}: ${policy.gate_commands.join(", ")}`,
+    );
+  } else if (checks["gate-commands"]?.status !== "ok") {
+    const pkgPath = join(testDir, "package.json");
+    try {
+      const scripts = JSON.parse(readText(pkgPath) || "null")?.scripts;
+      if (scripts && typeof scripts === "object") {
+        const found = ["test", "lint", "typecheck"].filter((name) => typeof scripts[name] === "string" && scripts[name].trim());
+        if (found.length) {
+          checks["gate-commands"] = check(
+            "gate-commands",
+            "Gate commands section",
+            "recommended",
+            "ok",
+            `package.json scripts in ${pkgPath}: ${found.map((name) => `npm run ${name}`).join(", ")}`,
+          );
+        }
+      }
+    } catch {
+      // A missing or invalid package.json leaves the heading check as it is.
     }
   }
 

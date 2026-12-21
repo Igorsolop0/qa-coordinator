@@ -12,7 +12,7 @@ const nodeDir = dirname(process.execPath);
 
 const MOCK_CLI = `#!/usr/bin/env node
 const probe = process.argv.slice(2).join(" ");
-if (["login --status", "login status", "auth status"].includes(probe)) process.exit(0);
+if (["login --status", "login status", "auth status", "auth status --json"].includes(probe)) process.exit(0);
 if (probe === "auth list --format json") {
   process.stdout.write(JSON.stringify([{ provider: "mock" }]));
   process.exit(0);

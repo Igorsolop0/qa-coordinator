@@ -375,6 +375,7 @@ test("Fallback chain: falls back from unavailable/failing CLI to OpenAI-compatib
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
       replace_defaults: true,
+      limits: { allow_paid_fallback: true },
       profiles: {
         gpt: {
           backends: [
@@ -445,7 +446,7 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
   try {
     const init = await mcp.rpc("initialize", { protocolVersion: "1999-01-01" });
     assert.equal(init.result.serverInfo.name, "qa-coordinator");
-    assert.equal(init.result.serverInfo.version, "0.2.0");
+    assert.equal(init.result.serverInfo.version, "0.3.0");
     assert.equal(init.result.protocolVersion, "2025-06-18");
 
     const ping = await mcp.rpc("ping");
@@ -453,13 +454,13 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
 
     const list = await mcp.rpc("tools/list");
     const toolNames = list.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["project_doctor", "coordinator_status", "route_qa_task", "ask_model", "ask_gpt", "ask_gemini"]);
+    assert.deepEqual(toolNames, ["project_doctor", "coordinator_status", "route_qa_task", "ask_model", "ask_gpt", "ask_gemini", "qa_gate_start", "qa_record_evidence", "qa_verify_step", "qa_cross_review", "qa_gate_finalize"]);
 
     const statusRes = await mcp.rpc("tools/call", { name: "coordinator_status", arguments: {} });
     const statusText = statusRes.result.content[0].text;
     assert.ok(!statusText.includes("secret-ds-value-must-never-leak"), "must never leak API keys");
     const statusObj = JSON.parse(statusText);
-    assert.equal(statusObj.version, "0.2.0");
+    assert.equal(statusObj.version, "0.3.0");
     assert.ok(statusObj.ready_profiles.includes("gpt"));
     assert.ok(statusObj.ready_profiles.includes("deepseek"));
     assert.ok(!statusObj.ready_profiles.includes("gemini"));
@@ -651,6 +652,7 @@ test("images fall back from CLI to API and reject paths outside the project", as
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
       replace_defaults: true,
+      limits: { allow_paid_fallback: true },
       profiles: {
         gemini: {
           backends: [
@@ -988,6 +990,7 @@ test("model override is not forced onto an incompatible fallback backend", async
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
       replace_defaults: true,
+      limits: { allow_paid_fallback: true },
       profiles: {
         mixed: {
           backends: [
@@ -1015,7 +1018,10 @@ test("model override is not forced onto an incompatible fallback backend", async
 });
 
 test("CLI presets pin read-only flags and dual review reports when only one family is ready", async () => {
-  assert.deepEqual(CLI_PRESETS.codex.args.slice(0, 4), ["exec", "--ephemeral", "--sandbox", "read-only"]);
+  assert.deepEqual(CLI_PRESETS.codex.args.slice(0, 5), ["exec", "--json", "--ephemeral", "--sandbox", "read-only"]);
+  assert.equal(CLI_PRESETS.codex.supportsImages, true);
+  assert.equal(CLI_PRESETS.claude.supportsImages, true);
+  assert.ok(CLI_PRESETS.claude.args.includes("json"));
   assert.ok(CLI_PRESETS.antigravity.args.includes("plan"));
   assert.ok(CLI_PRESETS.antigravity.args.includes("--sandbox"));
   assert.ok(CLI_PRESETS.claude.args.includes("plan"));
@@ -1258,6 +1264,7 @@ setTimeout(() => process.stdout.write("LATE"), 10000);
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
       replace_defaults: true,
+      limits: { allow_paid_fallback: true },
       profiles: {
         gpt: {
           backends: [
@@ -1289,6 +1296,7 @@ test("a CLI run that times out or floods stdout is killed and does not wait for 
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
       replace_defaults: true,
+      limits: { max_retries: 0 },
       profiles: {
         slow: { backends: [{ id: "slow", transport: "cli", command: slow, args: [], promptMode: "stdin" }] },
         flood: { backends: [{ id: "flood", transport: "cli", command: flood, args: [], promptMode: "stdin" }] },
@@ -1326,7 +1334,7 @@ setTimeout(() => process.stdout.write("SLOW_OK"), 300);
   const cfgPath = join(dir, "models.json");
   writeFileSync(cfgPath, JSON.stringify({
     replace_defaults: true,
-    limits: { max_calls_per_run: 1, max_calls_per_process: 3 },
+    limits: { max_calls_per_run: 1, max_calls_per_process: 3, max_retries: 0 },
     profiles: {
       slow: { backends: [{ id: "slow", transport: "cli", command: slow, args: [], promptMode: "stdin", family: "openai" }] },
       broken: { backends: [{ id: "broken", transport: "cli", command: failScript, args: [], promptMode: "stdin", family: "openai" }] },
