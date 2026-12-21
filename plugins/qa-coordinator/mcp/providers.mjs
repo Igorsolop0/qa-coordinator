@@ -498,7 +498,7 @@ export function userConfigPath(env = process.env) {
 
 export function runDirectory(env = process.env) {
   const configured = envValue(env, "QA_COORDINATOR_RUN_DIR");
-  if (configured) return resolve(configured);
+  if (configured) return resolve(expandHome(configured, env));
   const home = envValue(env, "HOME") || homedir();
   return resolve(home, ".qa-coordinator-runs");
 }
@@ -509,12 +509,13 @@ const START_CWD = process.cwd();
 // Never pass a tool argument as startCwd.
 export function projectDirectory(env = process.env, startCwd = START_CWD) {
   const configured = envValue(env, "QA_COORDINATOR_PROJECT_DIR");
-  return resolve(startCwd || START_CWD, configured || ".");
+  return resolve(startCwd || START_CWD, expandHome(configured || ".", env));
 }
 
 const MAX_SYMLINK_HOPS = 40;
 const SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
 const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
 
 function pathComponents(path) {
   return path.split(SEPARATORS).filter(Boolean);
@@ -608,11 +609,23 @@ export function confinePath(target, roots, options = {}) {
   return resolved;
 }
 
+function lstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
 // Reads a regular file inside the roots without following a final symlink and refuses hard links.
+// A FIFO, device or directory is refused before it is opened, and the open never blocks.
 export function readConfinedFile(target, roots, options = {}) {
   const label = options.label || "path";
   const confined = confinePath(target, roots, options);
-  const fd = openSync(confined, constants.O_RDONLY | O_NOFOLLOW);
+  const before = lstatOrNull(confined);
+  if (before && !before.isFile()) throw new Error(`${label} is not a regular file: ${target}`);
+  const fd = openSync(confined, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
     const info = fstatSync(fd);
     if (!info.isFile()) throw new Error(`${label} is not a regular file: ${target}`);
@@ -636,9 +649,25 @@ export function confineWorkingDirectory(cwd, env = process.env) {
 
 const OUTPUT_SCOPE = { label: "output path", scope: "run directory", noFollowLeaf: true, refuseHardLinks: true };
 
+// Also refuses a target that cannot be written as a file, so callers can check before the model runs.
 export function resolveRunOutputPath(target, env = process.env) {
   const runDir = runDirectory(env);
-  return confinePath(target, [runDir], { ...OUTPUT_SCOPE, base: runDir, env });
+  const resolved = confinePath(target, [runDir], { ...OUTPUT_SCOPE, base: runDir, env });
+  if (resolved === existingRealpath(runDir)) {
+    throw new Error(`output path is the run directory itself; name a file inside it: ${target}`);
+  }
+  const leaf = lstatOrNull(resolved);
+  if (leaf?.isDirectory()) throw new Error(`output path is a directory: ${target}`);
+  if (leaf && !leaf.isFile()) throw new Error(`output path is not a regular file: ${target}`);
+  for (let dir = dirname(resolved); ; dir = dirname(dir)) {
+    const info = lstatOrNull(dir);
+    if (info) {
+      if (!info.isDirectory()) throw new Error(`output path has a parent that is not a directory: ${target}`);
+      break;
+    }
+    if (dir === dirname(dir)) break;
+  }
+  return resolved;
 }
 
 // Opens without truncating, then checks that the open file is still the confined path before the
@@ -648,7 +677,7 @@ export function writeRunOutput(target, text, env = process.env, options = {}) {
   const first = resolveRunOutputPath(target, env);
   mkdirSync(dirname(first), { recursive: true });
   const confined = confinePath(first, [runDir], { ...OUTPUT_SCOPE, env });
-  const fd = openSync(confined, constants.O_WRONLY | constants.O_CREAT | O_NOFOLLOW, 0o666);
+  const fd = openSync(confined, constants.O_WRONLY | constants.O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o666);
   try {
     options.afterOpen?.(confined);
     const opened = fstatSync(fd);
@@ -675,7 +704,8 @@ export function writeRunOutput(target, text, env = process.env, options = {}) {
 export function loadConfig(options = {}) {
   const env = options.env || process.env;
   const projectDir = resolve(options.projectDir || projectDirectory(env));
-  const explicit = options.configPath || envValue(env, "QA_COORDINATOR_CONFIG") || null;
+  const configured = options.configPath || envValue(env, "QA_COORDINATOR_CONFIG");
+  const explicit = configured ? expandHome(configured, env) : null;
   const homeConfig = userConfigPath(env);
 
   let loadedPath = null;
@@ -1490,6 +1520,7 @@ async function runGeminiApiBackend(backend, { prompt, system, model, images, max
 
 export async function askProfile(profileName, prompt, options = {}) {
   const env = options.env || process.env;
+  const cwd = options.cwd ? confineWorkingDirectory(options.cwd, env) : undefined;
   const { config } = loadConfig({ configPath: options.configPath, env, projectDir: options.projectDir || projectDirectory(env) });
   const configured = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : null;
   if (!configured || configured.backends.length === 0) {
@@ -1541,13 +1572,13 @@ export async function askProfile(profileName, prompt, options = {}) {
           const failure = authProbeFailure(backend, await checkCliAuth(binPath, backend, env, { useCache: true }));
           if (failure) throw fail(`${failure.reason}; skipped without starting it (setup: ${failure.setup})`, failure.code);
         }
-        const confinedImages = images.length ? loadImages(images, { env, cwd: options.cwd }).map((i) => i.path) : [];
+        const confinedImages = images.length ? loadImages(images, { env, cwd }).map((i) => i.path) : [];
         result = await runCliBackend(backend, {
           prompt,
           system: options.system,
           model,
           timeoutMs,
-          cwd: options.cwd,
+          cwd,
           env,
           images: confinedImages,
         });
@@ -1560,7 +1591,7 @@ export async function askProfile(profileName, prompt, options = {}) {
           maxOut,
           timeoutMs,
           env,
-          cwd: options.cwd,
+          cwd,
         });
       } else if (backend.transport === "gemini-api") {
         result = await runGeminiApiBackend(backend, {
@@ -1571,7 +1602,7 @@ export async function askProfile(profileName, prompt, options = {}) {
           maxOut,
           timeoutMs,
           env,
-          cwd: options.cwd,
+          cwd,
         });
       } else {
         throw new Error(`unsupported transport "${backend.transport}"`);
