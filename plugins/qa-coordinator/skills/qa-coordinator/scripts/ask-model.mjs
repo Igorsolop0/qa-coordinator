@@ -3,10 +3,21 @@
 // Usage:
 //   node ask-model.mjs <profile> <prompt.md> <out.md> [image.png|jpg|webp ...]
 //   node ask-model.mjs --check            show which profiles/backends are ready (never prints keys)
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+// prompt.md and images resolve from the current directory and must be inside the project root or
+// the run directory. out.md must be inside the run directory; a relative out.md is relative to it.
+import { readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { askProfile, loadConfig, status } from "../../../mcp/providers.mjs";
+import {
+  askProfile,
+  confinePath,
+  loadConfig,
+  projectDirectory,
+  resolveRunOutputPath,
+  runDirectory,
+  status,
+  writeRunOutput,
+} from "../../../mcp/providers.mjs";
 
 export { askProfile as ask, loadConfig, status };
 
@@ -31,11 +42,16 @@ if (isMainModule()) {
     fail("usage: ask-model.mjs <profile> <prompt.md> <out.md> [images...] | --check", 2);
   }
   try {
+    const env = process.env;
+    const roots = [projectDirectory(env), runDirectory(env)];
+    const base = process.cwd();
+    const prompt = confinePath(promptPath, roots, { base, env, label: "prompt path" });
+    const imagePaths = images.map((p) => confinePath(p, roots, { base, env, label: "image path" }));
+    const out = resolveRunOutputPath(outPath, env);
     const started = Date.now();
-    const r = await askProfile(profile, readFileSync(promptPath, "utf8"), { images });
-    mkdirSync(dirname(resolve(outPath)), { recursive: true });
-    writeFileSync(outPath, r.text.endsWith("\n") ? r.text : r.text + "\n");
-    console.log(`ok ${outPath} | ${r.profile} (${r.backend}/${r.transport}) ${r.model} | in ${r.usage.input ?? "?"} out ${r.usage.output ?? "?"} | ${((Date.now() - started) / 1000).toFixed(1)} s`);
+    const r = await askProfile(profile, readFileSync(prompt, "utf8"), { images: imagePaths });
+    const saved = writeRunOutput(out, r.text, env);
+    console.log(`ok ${saved} | ${r.profile} (${r.backend}/${r.transport}) ${r.model} | in ${r.usage.input ?? "?"} out ${r.usage.output ?? "?"} | ${((Date.now() - started) / 1000).toFixed(1)} s`);
   } catch (e) {
     fail(e.message);
   }

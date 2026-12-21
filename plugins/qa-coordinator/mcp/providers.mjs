@@ -9,6 +9,8 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSyn
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { closeSync, lstatSync, openSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { basename, parse, sep } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = resolve(here, "..");
@@ -447,36 +449,127 @@ export function runDirectory(env = process.env) {
   return resolve(home, ".qa-coordinator-runs");
 }
 
-export function projectDirectory(env = process.env, cwd = process.cwd()) {
+const START_CWD = process.cwd();
+
+// The project root comes from QA_COORDINATOR_PROJECT_DIR or the directory the process started in.
+// Never pass a tool argument as startCwd.
+export function projectDirectory(env = process.env, startCwd = START_CWD) {
   const configured = envValue(env, "QA_COORDINATOR_PROJECT_DIR");
-  return resolve(configured || cwd || process.cwd());
+  return resolve(startCwd || START_CWD, configured || ".");
 }
 
+const MAX_SYMLINK_HOPS = 40;
+const SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+
+function pathComponents(path) {
+  return path.split(SEPARATORS).filter(Boolean);
+}
+
+// Resolves every symlink in the path, dangling ones included; components that do not exist yet
+// are kept as they are.
 function existingRealpath(target) {
-  let probe = resolve(target);
-  const missing = [];
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    missing.unshift(probe.slice(parent.length).replace(/^[/\\]/, ""));
-    probe = parent;
+  const start = resolve(target);
+  let current = parse(start).root;
+  const pending = pathComponents(start.slice(current.length));
+  let hops = 0;
+  while (pending.length) {
+    const name = pending.shift();
+    if (name === ".") continue;
+    if (name === "..") {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, name);
+    let info = null;
+    try {
+      info = lstatSync(next);
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+    }
+    if (!info?.isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    if (++hops > MAX_SYMLINK_HOPS) throw new Error(`too many symbolic links in ${target}`);
+    const link = readlinkSync(next);
+    const linkRoot = parse(link).root;
+    if (linkRoot) current = linkRoot;
+    pending.unshift(...pathComponents(link.slice(linkRoot.length)));
   }
-  const realBase = existsSync(probe) ? realpathSync(probe) : probe;
-  return missing.length ? join(realBase, ...missing) : realBase;
+  return current;
 }
 
-export function confinePath(target, roots) {
+function expandHome(target, env) {
+  if (target !== "~" && !target.startsWith("~/") && !(process.platform === "win32" && target.startsWith("~\\"))) {
+    return target;
+  }
+  const home = envValue(env, "HOME") || homedir();
+  return target === "~" ? home : join(home, target.slice(2));
+}
+
+function isInside(root, target) {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+// Returns the real path of target when it lies inside one of the roots. Relative targets resolve
+// against options.base (default: the first root); a leading ~/ is the home directory. With
+// options.noFollowLeaf an existing symlink as the last component is rejected.
+export function confinePath(target, roots, options = {}) {
+  const label = options.label || "path";
   if (typeof target !== "string" || !target.trim()) {
-    throw new Error("path is required");
+    throw new Error(`${label} is required`);
   }
-  const resolved = existingRealpath(isAbsolute(target) ? target : resolve(target));
-  for (const root of roots) {
-    if (!root) continue;
-    const realRoot = existingRealpath(root);
-    const rel = relative(realRoot, resolved);
-    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) return resolved;
+  const env = options.env || process.env;
+  const allowed = (roots || []).filter(Boolean);
+  const base = options.base || allowed[0] || START_CWD;
+  const absolute = resolve(base, expandHome(target, env));
+  const resolved = existingRealpath(absolute);
+  if (!allowed.some((root) => isInside(existingRealpath(root), resolved))) {
+    throw new Error(`${label} is outside the allowed ${options.scope || "project or run directory"}: ${target}`);
   }
-  throw new Error(`path is outside the allowed project or run directory: ${target}`);
+  if (options.noFollowLeaf) {
+    const leaf = join(existingRealpath(dirname(absolute)), basename(absolute));
+    let leafInfo = null;
+    try {
+      leafInfo = lstatSync(leaf);
+    } catch {}
+    if (leafInfo?.isSymbolicLink()) throw new Error(`${label} is a symbolic link: ${target}`);
+  }
+  return resolved;
+}
+
+export function confineWorkingDirectory(cwd, env = process.env) {
+  const root = projectDirectory(env);
+  const resolved = confinePath(cwd, [root, runDirectory(env)], { base: root, env, label: "cwd" });
+  let info = null;
+  try {
+    info = statSync(resolved);
+  } catch {}
+  if (!info?.isDirectory()) throw new Error(`cwd is not a directory: ${cwd}`);
+  return resolved;
+}
+
+const OUTPUT_SCOPE = { label: "output path", scope: "run directory", noFollowLeaf: true };
+
+export function resolveRunOutputPath(target, env = process.env) {
+  const runDir = runDirectory(env);
+  return confinePath(target, [runDir], { ...OUTPUT_SCOPE, base: runDir, env });
+}
+
+export function writeRunOutput(target, text, env = process.env) {
+  const runDir = runDirectory(env);
+  const first = resolveRunOutputPath(target, env);
+  mkdirSync(dirname(first), { recursive: true });
+  const confined = confinePath(first, [runDir], { ...OUTPUT_SCOPE, env });
+  const fd = openSync(confined, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | O_NOFOLLOW, 0o666);
+  try {
+    writeFileSync(fd, text.endsWith("\n") ? text : `${text}\n`);
+  } finally {
+    closeSync(fd);
+  }
+  return confined;
 }
 
 export function loadConfig(options = {}) {
@@ -848,19 +941,24 @@ const MIME_TYPES = {
 
 function allowedImageRoots(options = {}) {
   const env = options.env || process.env;
-  return [
-    projectDirectory(env, options.cwd || process.cwd()),
-    runDirectory(env),
-  ];
+  return [projectDirectory(env), runDirectory(env)];
 }
 
 function loadImages(images = [], options = {}) {
-  const roots = allowedImageRoots(options);
+  if (!images.length) return [];
+  const env = options.env || process.env;
+  const roots = allowedImageRoots({ env });
+  const base = options.cwd ? confineWorkingDirectory(options.cwd, env) : projectDirectory(env);
   return images.map((p) => {
-    const confined = confinePath(p, roots);
+    const confined = confinePath(p, roots, { base, env, label: "image path" });
     const type = MIME_TYPES[extname(confined).toLowerCase()];
     if (!type) throw new Error(`unsupported image type: ${p}`);
-    return { path: confined, type, data: readFileSync(confined).toString("base64") };
+    const fd = openSync(confined, constants.O_RDONLY | O_NOFOLLOW);
+    try {
+      return { path: confined, type, data: readFileSync(fd).toString("base64") };
+    } finally {
+      closeSync(fd);
+    }
   });
 }
 

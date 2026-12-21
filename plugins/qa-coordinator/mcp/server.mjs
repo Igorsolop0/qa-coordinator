@@ -14,6 +14,7 @@ import {
   runDirectory,
   status,
 } from "./providers.mjs";
+import { confineWorkingDirectory, resolveRunOutputPath, writeRunOutput } from "./providers.mjs";
 
 const VERSION = "0.2.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
@@ -216,19 +217,17 @@ const tools = [
 ];
 
 function saveOutput(outputPath, text) {
-  const runDir = runDirectory(process.env);
-  mkdirSync(runDir, { recursive: true });
-  const confined = confinePath(outputPath, [runDir]);
-  mkdirSync(dirname(confined), { recursive: true });
-  const again = confinePath(confined, [runDir]);
-  writeFileSync(again, text.endsWith("\n") ? text : `${text}\n`);
-  return again;
+  return writeRunOutput(outputPath, text, process.env);
 }
 
 async function handleAsk(profile, args) {
   if (typeof args.prompt !== "string" || !args.prompt.trim()) {
     throw new Error("prompt is required");
   }
+  const cwd = args.cwd != null && args.cwd !== "" ? confineWorkingDirectory(args.cwd, process.env) : undefined;
+  const outputPath = args.output_path != null && args.output_path !== ""
+    ? resolveRunOutputPath(args.output_path, process.env)
+    : null;
   const runId = runKey(args);
   if (callsUsed(runId) >= maxCalls()) {
     throw new Error(`call budget for run "${runId}" reached (${maxCalls()}); ask the user before continuing`);
@@ -237,13 +236,13 @@ async function handleAsk(profile, args) {
     system: args.system,
     model: args.model,
     timeoutMs: args.timeout_ms,
-    cwd: args.cwd,
+    cwd,
     images: args.images || [],
   });
   callsByRun.set(runId, callsUsed(runId) + 1);
   let savedTo = null;
-  if (args.output_path) {
-    savedTo = saveOutput(args.output_path, r.text);
+  if (outputPath) {
+    savedTo = saveOutput(outputPath, r.text);
   }
   return {
     profile: r.profile,
