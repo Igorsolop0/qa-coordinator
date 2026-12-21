@@ -58,6 +58,7 @@ if (isMainModule()) {
         lanes: typeof args.lanes === "string" ? args.lanes.split(",").map((s) => s.trim()).filter(Boolean) : [],
         frozen_baseline_sha: args.frozen_baseline_sha,
         frozen_test_files: typeof args.frozen_test_files === "string" ? args.frozen_test_files.split(",").map((s) => s.trim()).filter(Boolean) : [],
+        restart: args.restart === true,
       });
       console.log(JSON.stringify(result, null, 2));
     } else if (command === "record") {

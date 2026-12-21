@@ -1,7 +1,7 @@
 // QA Gate Ledger: path-confined qa-ledger.json + trace.jsonl under .qa-runs/<run-id>/.
 
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import {
   confinePath,
@@ -28,8 +28,8 @@ export const DEFAULT_RISK_TIERS = {
   high: [...DEFAULT_STEPS],
 };
 
-const SETUP_CRASH_RE = /\b(401|403|unauthori[sz]ed|forbidden|timed? ?out|timeout|econnreset|econnrefused|enoent|cannot find module|setup (?:failed|crash)|beforeAll|fixture)\b/i;
-const ASSERTION_RE = /\b(AssertionError|ERR_ASSERTION|assert(?:ion)? failed)\b/i;
+const SETUP_CRASH_RE = /\b(401|403|unauthori[sz]ed|forbidden|timed? ?out|timeout|econnreset|econnrefused|enoent|cannot find module|setup (?:failed|crash)|beforeAll)\b/i;
+const ASSERTION_RE = /\b(AssertionError|ERR_ASSERTION|assert(?:ion)? failed|expect\s*\(|toBe(?:Visible|Enabled|Hidden)?\s*\(|toEqual\s*\(|toHave\w*\s*\()/i;
 const COMMIT_ID_RE = /^[0-9a-f]{7,40}$/i;
 const ledgerLocks = new Map();
 
@@ -181,11 +181,21 @@ export async function qaGateStart(args = {}, options = {}) {
   const runId = assertRunId(args.run_id);
   const { config } = loadConfig({ env, projectDir: options.projectDir || projectDirectory(env), configPath: options.configPath });
   const riskTier = typeof args.risk_tier === "string" && args.risk_tier.trim() ? args.risk_tier.trim() : "high";
-  const lanes = Array.isArray(args.lanes) ? args.lanes.map(String) : [];
+  const lanes = Array.isArray(args.lanes) && args.lanes.length
+    ? args.lanes.map(String)
+    : (config.policy.lanes || []);
   const steps = requiredSteps(riskTier, config.policy);
   const project = projectDirectory(env);
   await runLedgerDir(runId, env);
   mkdirSync(join(project, ".qa-runs", runId), { recursive: true });
+  const existing = ledgerPath(runId, env);
+  if (existsSync(existing)) {
+    if (args.restart !== true) {
+      throw new Error(`QA ledger for run "${runId}" already exists; pass restart: true to archive it and start again`);
+    }
+    const archived = join(project, ".qa-runs", runId, `qa-ledger.${Date.now()}.json`);
+    renameSync(existing, archived);
+  }
   const head = currentHead(project, env);
   const ledger = {
     run_id: runId,
@@ -243,13 +253,25 @@ function verifyRed(record) {
   if (!failed && evidence.status !== "fail" && evidence.status !== "red") {
     return { ok: false, reason: "verify_red needs a failing run (non-zero exit or status fail/red)" };
   }
-  if (SETUP_CRASH_RE.test(output)) {
+  const assertion = ASSERTION_RE.test(output) || evidence.status === "assertion_failure";
+  if (SETUP_CRASH_RE.test(output) && !assertion) {
     return { ok: false, reason: "verify_red looks like 401/403/timeout/setup crash rather than an assertion failure" };
   }
-  if (!ASSERTION_RE.test(output) && evidence.status !== "assertion_failure") {
+  if (!assertion) {
     return { ok: false, reason: "verify_red output does not indicate an assertion failure" };
   }
   return { ok: true, reason: "failing run is an assertion failure" };
+}
+
+function verifyCrossReview(ledger, env) {
+  const reviews = Array.isArray(ledger.reviews) ? ledger.reviews : [];
+  if (!reviews.length) return { ok: false, reason: "cross_review has no qa_cross_review result" };
+  const head = currentHead(projectDirectory(env), env);
+  const current = [...reviews].reverse().find((review) => !head || !review.commit_sha || review.commit_sha === head);
+  if (!current) return { ok: false, reason: `cross_review has no review for current HEAD ${head}` };
+  const open = (ledger.steps.cross_review?.findings || []).filter((finding) => finding.status !== "fixed");
+  if (open.length) return { ok: false, reason: "cross_review still has open findings" };
+  return { ok: true, reason: "cross_review recorded a qa_cross_review result for current HEAD" };
 }
 
 function verifyGreen(ledger, record, env) {
@@ -302,6 +324,7 @@ export async function qaVerifyStep(args = {}, options = {}) {
     let result;
     if (step === "verify_red") result = verifyRed(record);
     else if (step === "verify_green") result = verifyGreen(ledger, record, env);
+    else if (step === "cross_review") result = verifyCrossReview(ledger, env);
     else {
       const evidence = latestEvidence(record);
       const done = record.status === "pass" || record.status === "fixed" || record.status === "ok" || evidence?.status === "pass";
@@ -367,6 +390,7 @@ export async function qaCrossReview(args = {}, options = {}) {
     usage: result.usage || {},
     text: result.text,
     findings,
+    commit_sha: currentHead(projectDirectory(env), env),
   };
   const applied = await withLedgerLock(args.run_id, async () => {
     const fresh = readLedger(args.run_id, env);
@@ -431,6 +455,10 @@ export async function qaGateFinalize(args = {}, options = {}) {
         const green = verifyGreen(ledger, record, env);
         record.verified = green.ok;
         record.verify_reason = green.reason;
+      } else if (step === "cross_review") {
+        const review = verifyCrossReview(ledger, env);
+        record.verified = review.ok;
+        record.verify_reason = review.reason;
       }
       if (!record.verified) unverified.push(step);
     }

@@ -1327,9 +1327,22 @@ function applyPolicy(probe, allowed, name) {
 
 export async function status(options = {}) {
   const { path, source, project_path, config } = loadConfig(options);
-  const allowed = config.policy.allowed_families;
+  const allowed = config.policy.policy_mode === "unrestricted" ? null : config.policy.allowed_families;
   const entries = await Promise.all(Object.entries(config.profiles).map(async ([name, profile]) => {
     const backends = await Promise.all(profile.backends.map(async (backend) => applyPolicy(await probeBackend(backend, options), allowed, name)));
+    const allowPaid = Boolean(config.policy.allow_paid_fallback);
+    const unpaidReady = profile.backends.some((backend, index) => !isPaidBackend(backend) && backends[index].ready);
+    if (!allowPaid && unpaidReady) {
+      for (let i = 0; i < backends.length; i += 1) {
+        if (isPaidBackend(profile.backends[i]) && backends[i].ready) {
+          backends[i] = {
+            ...backends[i],
+            ready: false,
+            reason: `paid API fallback is disabled for "${profile.backends[i].id}"; set allow_paid_fallback to true to opt in`,
+          };
+        }
+      }
+    }
     const active = backends.find((b) => b.ready) || null;
     let reason = null;
     if (!active) {
@@ -1717,7 +1730,7 @@ export async function askProfile(profileName, prompt, options = {}) {
     throw new Error(`unknown profile "${profileName}"; available profiles: ${known}`);
   }
 
-  const allowed = config.policy.allowed_families;
+  const allowed = config.policy.policy_mode === "unrestricted" ? null : config.policy.allowed_families;
   const blocked = [];
   if (allowed) {
     for (const backend of configured.backends) {
@@ -1741,7 +1754,22 @@ export async function askProfile(profileName, prompt, options = {}) {
   const allowPaid = options.allowPaidFallback ?? config.policy.allow_paid_fallback ?? Boolean(limits.allow_paid_fallback);
   const retries = options.maxRetries ?? limits.max_retries ?? 2;
   const backoffMs = options.retryBackoffMs ?? limits.retry_backoff_ms ?? 200;
-  const hasUnpaid = profile.backends.some((backend) => !isPaidBackend(backend) && (backend.transport !== "cli" || Boolean(findBinary(backend.command, env))));
+  const unpaidReady = [];
+  for (const backend of profile.backends) {
+    if (isPaidBackend(backend)) continue;
+    if (backend.transport !== "cli") {
+      unpaidReady.push(backend);
+      continue;
+    }
+    const binPath = findBinary(backend.command, env);
+    if (!binPath) continue;
+    if (backend.authProbe?.length) {
+      const auth = await checkCliAuth(binPath, backend, env, { useCache: true });
+      if (auth.state === "signed-out") continue;
+    }
+    unpaidReady.push(backend);
+  }
+  const hasUnpaid = unpaidReady.length > 0;
   const errors = blocked.map(({ backend, reason }) => ({
     backend: backend.id,
     transport: backend.transport,

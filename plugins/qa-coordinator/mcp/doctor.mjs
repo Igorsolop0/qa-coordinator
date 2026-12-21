@@ -402,6 +402,8 @@ export async function runDoctor(options = {}) {
   const suggestion = JSON.stringify(suggestedFamilies.length ? suggestedFamilies : ["<family>"]);
   if (configError) {
     checks["model-policy"] = check("model-policy", "Allowed model families", "required", "missing", configError, "fix the configuration error named in detail, then run project_doctor again");
+  } else if (policy.policy_mode === "unrestricted") {
+    checks["model-policy"] = check("model-policy", "Allowed model families", "required", "ok", "policy_mode unrestricted: any connected model family may receive project code");
   } else if (policy.allowed_families === null) {
     checks["model-policy"] = check(
       "model-policy",

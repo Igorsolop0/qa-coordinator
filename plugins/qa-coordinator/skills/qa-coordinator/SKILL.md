@@ -1,15 +1,14 @@
 ---
 name: qa-coordinator
 description: |
-  Coordinate a multi-model QA run: test generation, independent test/PR review, bias and
-  blind-spot checks, shift-left test design checks, and triage of red Playwright runs.
-  Use when the user says "use the qa-coordinator", "coordinate this QA run", "run the multi-model
-  QA coordinator", "generate tests and have another model review them", "cross-model review",
-  "check this test plan for bias", or asks Claude Code to split QA work across models and bring
-  back only the decisions that are theirs.
-  A qa-skills skill writes, models of other families review through the local qa-coordinator MCP
-  server, and the project's own gate commands decide. Checks first that the project has stated
-  what the run needs, and starts nothing until it has.
+  Sidecar QA verification and optional full QA coordination: QA Gate Ledger, independent
+  cross-family review, bias checks, and Playwright/API test coordination.
+  Use when the user says "use the qa-coordinator", "coordinate this QA run", "run the QA gate
+  ledger", "sidecar QA", "verify this change with the QA ledger", "generate tests and have another
+  model review them", "cross-model review", or "check this test plan for bias".
+  In sidecar mode the harness drives implementation and this skill records the ledger. In
+  coordinator mode a qa-skills skill writes and other families review. Required doctor items
+  still stop a run; recommended headings do not stop sidecar mode.
   Not for: a single skill run with no second opinion (call that skill directly), or discussing
   the workflow without running it.
 argument-hint: "Goal: <what done means, and the check that proves it>"
@@ -46,6 +45,32 @@ Two modes:
 You do not write the tests and you do not review them yourself. The split exists because a model
 that checks its own work tends to find what it already believed. Bring the user only the decisions
 that are theirs.
+
+Choose the mode first. Sidecar mode is the default whenever another harness is already driving
+the change. Coordinator mode applies only when the user asked you to coordinate a full QA run.
+
+## Sidecar mode
+
+Use this sequence and do not start a writer workflow:
+
+1. Run `project_doctor`. Required gaps stop the run. Recommended headings do not.
+2. If `allowed_families` is missing, run the first-run dialogue and persist the policy.
+3. `qa_gate_start` with `run_id`, ticket, risk tier and lanes. Default required steps:
+   - `low`: `verify_green`, `cross_review`
+   - `medium`: `repro`, `spec`, `verify_red`, `fix`, `verify_green`, `cross_review`
+   - `high`: those plus `bias_read`, `security_check`
+4. After each real command, `qa_record_evidence` with `commit_sha`, `exit_code` and `output`.
+5. `qa_verify_step` for `verify_red`: `output` must show an assertion failure (`AssertionError` or
+   `expect(received)...`), not a 401/403/setup crash. A timeout counts as a crash only when no
+   assertion line is present.
+6. `qa_verify_step` for `verify_green`: `exit_code` 0 and `commit_sha` equal to current HEAD.
+7. `qa_cross_review` for the independent reviewer. A caller `status: pass` is not enough.
+8. `qa_gate_finalize`. If it returns `PASS`, the gate is done. If it returns `BLOCKED`, show the
+   user every missing, unverified or unfixed step and do not call the change finished.
+
+The ledger CLI is `node "${CLAUDE_PLUGIN_ROOT}/scripts/qa-gate.mjs"`.
+
+## Coordinator mode
 
 Work through steps 0 to 8 in order. Each step says who runs it, what it reads, the file it leaves in
 the run directory, and what stops the run. Do not skip ahead: every step relies on what an earlier
@@ -87,7 +112,7 @@ server, because only the server counts the call budget of a run.
   contract: `allowed_families`, `sensitive_terms`, `test_dir`, `lanes`, `risk_tiers`,
   `required_gates`, `gate_commands`, `allow_paid_fallback` and the profile selections.
 - **QA Gate Ledger.** `.qa-runs/<run-id>/qa-ledger.json` and `trace.jsonl` inside the project root.
-  CI can drive the same ledger with `node plugins/qa-coordinator/scripts/qa-gate.mjs`.
+  CI can drive the same ledger with `node "${CLAUDE_PLUGIN_ROOT}/scripts/qa-gate.mjs"`.
 - **Run directory.** One folder per run under `run_dir` from the doctor output, for example
   `<run_dir>/<project>-<YYYYMMDD-HHMM>/`. Take `run_dir` from the output and do not assume the
   default (`~/.qa-coordinator-runs`): the user can move it with `QA_COORDINATOR_RUN_DIR`, and
@@ -141,10 +166,10 @@ When `ok` is false:
      mode this does not stop the run. If the user wants the heading, add it after they confirm.
    - `model-policy`: run the first-run dialogue. Ask whether this repository is **unrestricted**
      (any connected model family may see the code) or **restricted** (only named families or
-     operators). For unrestricted, write every family `coordinator_status` reports as ready, set
-     `"policy_mode": "unrestricted"`, and say that the open policy was chosen on purpose. For
-     restricted, write only the families the user named and `"policy_mode": "restricted"`. Never
-     send code out before `allowed_families` is saved.
+     operators). For unrestricted, set `"policy_mode": "unrestricted"` and still write
+     `allowed_families` as a record of the choice; unrestricted mode does not refuse a family that
+     becomes ready later. For restricted, write only the families the user named and
+     `"policy_mode": "restricted"`. Never send code out before the policy is saved.
    - `ready-profile`: no allowed profile is signed in or has a key. The user signs in to a CLI,
      adds an API key (see the plugin's SETUP.md), or widens `allowed_families`. Only
      `coordinator_status` probes CLI logins every time; the other tools may reuse a result for up
@@ -399,17 +424,6 @@ it to the user.
    lane brief with everything pasted in), and write a stop note in `STATE.md`: done, failed, or
    what it needs from the user. More rounds burn the budget, and a lane that fails twice usually
    has its problem in the requirement or the environment, not in the test.
-
-## Sidecar ledger
-
-When the harness is driving the change, keep a ledger instead of taking over the workflow:
-
-1. `qa_gate_start` with the `run_id`, ticket, risk tier and lanes.
-2. `qa_record_evidence` after each real command, with commit SHA, exit code and output.
-3. `qa_verify_step` for `verify_red` and `verify_green` before you trust those runs.
-4. `qa_cross_review` for the independent reviewer; it records usage into the ledger and `trace.jsonl`.
-5. `qa_gate_finalize` before the feature or pull request is called done. `BLOCKED` means a required
-   step is missing, unverified, or still has an open finding.
 
 ## Step 8: report
 

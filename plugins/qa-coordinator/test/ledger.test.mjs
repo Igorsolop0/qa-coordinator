@@ -243,7 +243,9 @@ test("qa-gate CLI finalize exits non-zero when BLOCKED and zero when PASS", asyn
     const verifyGreen = spawnSync(process.execPath, [cliPath, "verify", "--run-id", "cli-run", "--step", "verify_green"], { env: box.env, encoding: "utf8" });
     assert.equal(verifyGreen.status, 0, verifyGreen.stderr + verifyGreen.stdout);
 
-    spawnSync(process.execPath, [cliPath, "record", "--run-id", "cli-run", "--step", "cross_review", "--status", "pass", "--output", "reviewed"], { env: box.env });
+    await withEnv(box.env, async () => {
+      await callTool("qa_cross_review", { run_id: "cli-run", profile: "gpt", prompt: "review", author_profile: "gemini" });
+    });
     const verifyReview = spawnSync(process.execPath, [cliPath, "verify", "--run-id", "cli-run", "--step", "cross_review"], { env: box.env, encoding: "utf8" });
     assert.equal(verifyReview.status, 0, verifyReview.stderr + verifyReview.stdout);
 
@@ -293,13 +295,8 @@ test("stale verification, failing green runs, and frozen-test bypasses cannot PA
       output: "ok",
     }, { env: box.env });
     assert.equal((await qaVerifyStep({ run_id: "strict-run", step: "verify_green" }, { env: box.env })).ok, true);
-    await qaRecordEvidence({
-      run_id: "strict-run",
-      step: "cross_review",
-      status: "pass",
-      output: "reviewed",
-    }, { env: box.env });
-    assert.equal((await qaVerifyStep({ run_id: "strict-run", step: "cross_review" }, { env: box.env })).ok, true);
+    const fakePass = await qaVerifyStep({ run_id: "strict-run", step: "cross_review", status: "pass" }, { env: box.env });
+    assert.equal(fakePass.ok, false);
 
     await qaRecordEvidence({
       run_id: "strict-run",
@@ -360,6 +357,86 @@ test("verify_red rejects mocha and TAP setup crashes even when runner words appe
     }, { env: box.env });
     const tap = await qaVerifyStep({ run_id: "crash-run", step: "verify_red" }, { env: box.env });
     assert.equal(tap.ok, false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("verify_red accepts Playwright and Jest assertion failures", async () => {
+  const box = sandbox();
+  try {
+    await qaGateStart({ run_id: "pw-run", risk_tier: "high" }, { env: box.env });
+    for (const output of [
+      "Error: expect(received).toBe(expected)",
+      "expect(locator).toBeVisible() failed\nTimeout: 5000ms",
+      "expect(received).toEqual(expected)",
+    ]) {
+      await qaRecordEvidence({
+        run_id: "pw-run",
+        step: "verify_red",
+        status: "fail",
+        exit_code: 1,
+        output,
+      }, { env: box.env });
+      const red = await qaVerifyStep({ run_id: "pw-run", step: "verify_red" }, { env: box.env });
+      assert.equal(red.ok, true, `${output}: ${red.reason}`);
+    }
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("qa_gate_start refuses an existing ledger unless restart archives it", async () => {
+  const box = sandbox();
+  try {
+    await qaGateStart({
+      run_id: "keep-run",
+      risk_tier: "high",
+      frozen_test_files: ["spec.test.mjs"],
+    }, { env: box.env });
+    await qaRecordEvidence({
+      run_id: "keep-run",
+      step: "cross_review",
+      findings: [{ id: "r1", summary: "open issue", status: "open" }],
+    }, { env: box.env });
+    await assert.rejects(
+      () => qaGateStart({ run_id: "keep-run", risk_tier: "low" }, { env: box.env }),
+      /already exists/,
+    );
+    const kept = JSON.parse(readFileSync(join(box.project, ".qa-runs", "keep-run", "qa-ledger.json"), "utf8"));
+    assert.deepEqual(kept.frozen_test_files, ["spec.test.mjs"]);
+    assert.equal(kept.steps.cross_review.findings[0].id, "r1");
+    assert.equal(kept.risk_tier, "high");
+
+    await qaGateStart({ run_id: "keep-run", risk_tier: "low", restart: true }, { env: box.env });
+    const restarted = JSON.parse(readFileSync(join(box.project, ".qa-runs", "keep-run", "qa-ledger.json"), "utf8"));
+    assert.equal(restarted.risk_tier, "low");
+    assert.deepEqual(restarted.frozen_test_files, []);
+    const archived = (await import("node:fs")).readdirSync(join(box.project, ".qa-runs", "keep-run")).filter((name) => name.startsWith("qa-ledger.") && name !== "qa-ledger.json");
+    assert.equal(archived.length, 1);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("cross_review cannot PASS from caller status without qa_cross_review", async () => {
+  const box = sandbox();
+  try {
+    await qaGateStart({ run_id: "review-run", risk_tier: "low" }, { env: box.env });
+    await qaRecordEvidence({
+      run_id: "review-run",
+      step: "verify_green",
+      status: "pass",
+      commit_sha: box.sha,
+      exit_code: 0,
+      output: "ok",
+    }, { env: box.env });
+    assert.equal((await qaVerifyStep({ run_id: "review-run", step: "verify_green" }, { env: box.env })).ok, true);
+    const fake = await qaVerifyStep({ run_id: "review-run", step: "cross_review", status: "pass", output: "reviewed" }, { env: box.env });
+    assert.equal(fake.ok, false);
+    const fin = await qaGateFinalize({ run_id: "review-run" }, { env: box.env });
+    assert.equal(fin.verdict, "BLOCKED");
+    assert.ok(fin.unverified.includes("cross_review") || fin.missing.includes("cross_review"));
   } finally {
     box.cleanup();
   }

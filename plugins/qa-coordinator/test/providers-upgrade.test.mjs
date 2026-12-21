@@ -457,6 +457,48 @@ test("missing CLI does not block a ready paid API when that API is the usable ba
   }
 });
 
+test("signed-out CLI does not block a ready paid API when fallback is off", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-signedout-api-")));
+  clearAuthCache();
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: "API_OK" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const cli = writeCli(join(dir, "codex"), `#!/usr/bin/env node
+if (process.argv[2] === "login") process.exit(1);
+process.stdout.write("SHOULD_NOT_RUN");
+`);
+    const cfgPath = join(dir, "models.json");
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        gpt: {
+          family: "openai",
+          backends: [
+            { id: "codex-cli", transport: "cli", command: cli, authProbe: ["login", "status"], family: "openai" },
+            { id: "openai-api", transport: "openai-compatible", base_url: `http://127.0.0.1:${server.address().port}/v1`, api_key_env: "TEST_KEY", model: "gpt-x", family: "openai" },
+          ],
+        },
+      },
+    }));
+    const env = { ...isolatedEnv(dir), TEST_KEY: "paid-key-value" };
+    const st = await status({ configPath: cfgPath, env });
+    assert.equal(st.profiles.gpt.ready, true);
+    assert.equal(st.profiles.gpt.active_backend, "openai-api");
+    const result = await askProfile("gpt", "review", { configPath: cfgPath, env, cwd: dir, retryBackoffMs: 0 });
+    assert.equal(result.backend, "openai-api");
+    assert.equal(result.text, "API_OK");
+    assert.equal(requests.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("gemini-cli keeps GEMINI_API_KEY for env authentication and probes", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-gem-env-")));
   clearAuthCache();
@@ -497,7 +539,7 @@ test("CLI timeouts are not retried", async () => {
     const cli = writeCli(join(dir, "slow-cli"), `#!/usr/bin/env node
 const fs = require("node:fs");
 fs.writeFileSync(${JSON.stringify(counter)}, String(Number(fs.readFileSync(${JSON.stringify(counter)}, "utf8")) + 1));
-setTimeout(() => process.stdout.write("LATE"), 5000);
+setTimeout(() => process.stdout.write("LATE"), 8000);
 `);
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
@@ -506,9 +548,13 @@ setTimeout(() => process.stdout.write("LATE"), 5000);
       profiles: { gpt: { family: "openai", backends: [{ id: "slow", transport: "cli", command: cli, args: [], promptMode: "stdin", family: "openai" }] } },
     }));
     await assert.rejects(
-      () => askProfile("gpt", "review", { configPath: cfgPath, env: isolatedEnv(dir), cwd: dir, timeoutMs: 200, retryBackoffMs: 0 }),
+      () => askProfile("gpt", "review", { configPath: cfgPath, env: isolatedEnv(dir), cwd: dir, timeoutMs: 1500, retryBackoffMs: 0 }),
       /timed out/,
     );
+    const started = Date.now();
+    while (readFileSync(counter, "utf8") === "0" && Date.now() - started < 2000) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     assert.equal(readFileSync(counter, "utf8"), "1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
