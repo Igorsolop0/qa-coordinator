@@ -9,6 +9,7 @@ import {
   envValue,
   loadConfig,
   projectDirectory,
+  runDirectory,
   status,
 } from "./providers.mjs";
 
@@ -73,14 +74,48 @@ function realOrResolved(path) {
   }
 }
 
+const CODE_SPAN = /(`+)[^`]*?\1/g;
+
+// Returns the part of line outside HTML comments; state.comment carries an open comment to the
+// next line. A <!-- inside an inline code span does not open a comment.
+function outsideComments(line, state) {
+  let visible = "";
+  let rest = line;
+  for (;;) {
+    if (state.comment) {
+      const end = rest.indexOf("-->");
+      if (end < 0) return visible;
+      state.comment = false;
+      rest = rest.slice(end + 3);
+      continue;
+    }
+    const start = rest.replace(CODE_SPAN, (span) => " ".repeat(span.length)).indexOf("<!--");
+    if (start < 0) return visible + rest;
+    visible += rest.slice(0, start);
+    rest = rest.slice(start + 4);
+    state.comment = true;
+  }
+}
+
 function scanMarkdown(text) {
   const entries = [];
   let fence = null;
-  for (const line of String(text).split(/\r?\n/)) {
+  const comments = { comment: false };
+  for (const raw of String(text).split(/\r?\n/)) {
     if (fence) {
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
-      entries.push({ kind: "code", text: line });
+      const close = raw.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+        entries.push({ kind: "fence", text: raw });
+      } else {
+        entries.push({ kind: "code", text: raw });
+      }
+      continue;
+    }
+    const inComment = comments.comment;
+    const line = outsideComments(raw, comments);
+    if ((inComment || line !== raw) && !line.trim()) {
+      entries.push({ kind: "comment" });
       continue;
     }
     const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
@@ -118,7 +153,7 @@ function findSections(entries, target) {
     let hasCode = false;
     for (const next of entries.slice(index + 1)) {
       if (next.kind === "heading" && next.level <= entry.level) break;
-      if (next.kind === "fence" || (next.kind === "text" && INLINE_CODE.test(next.text))) hasCode = true;
+      if ((next.kind === "code" && next.text.trim()) || (next.kind === "text" && INLINE_CODE.test(next.text))) hasCode = true;
     }
     sections.push({ level: entry.level, title: entry.title, hasCode });
   });
@@ -193,6 +228,7 @@ function instructionSources(testDir, projectDir) {
 }
 
 function confineTestDir(value, root) {
+  if (isAbsolute(value)) throw new Error(`test_dir must be a relative path inside the project root: ${value}`);
   try {
     return confinePath(resolve(root, value), [root]);
   } catch {
@@ -249,18 +285,22 @@ export async function runDoctor(options = {}) {
 
   const requested = typeof options.testDir === "string" && options.testDir.trim() ? options.testDir.trim() : null;
   let testDir = projectDir;
+  let testDirValue = null;
   if (requested) {
     testDir = confineTestDir(requested, projectDir);
+    testDirValue = requested;
   } else {
     const fromFile = policy ? policy.test_dir : rawTestDir(projectFile, projectDir);
     if (fromFile) {
       try {
         testDir = confineTestDir(fromFile, projectDir);
+        testDirValue = fromFile;
       } catch {
         testDir = projectDir;
       }
     }
   }
+  const testDirExists = isDirectory(testDir);
 
   let st = null;
   let statusError = configError;
@@ -288,18 +328,21 @@ export async function runDoctor(options = {}) {
   const checks = {};
   const { sources, outside } = instructionSources(testDir, projectDir);
   const outsideNote = outside.length ? `; ${outside.join(", ")} points outside the project root and does not count` : "";
+  const testDirNote = testDir !== projectDir && !testDirExists
+    ? `; test_dir "${testDirValue}" does not exist or is not a directory, so the project root was used`
+    : "";
   const instructionFile = sources[0]?.path || null;
   const targetFile = instructionFile || join(testDir, "AGENTS.md");
   const sourceList = sources.map((source) => source.path).join(", ");
 
   checks.instructions = sources.length
-    ? check("instructions", "Instruction file", "required", "ok", `found ${sourceList}${outsideNote}`)
+    ? check("instructions", "Instruction file", "required", "ok", `found ${sourceList}${outsideNote}${testDirNote}`)
     : check(
       "instructions",
       "Instruction file",
       "required",
       "missing",
-      `no AGENTS.md or CLAUDE.md in ${testDir}${testDir === projectDir ? "" : ` or ${projectDir}`}${outsideNote}`,
+      `no AGENTS.md or CLAUDE.md in ${testDir}${testDir === projectDir ? "" : ` or ${projectDir}`}${outsideNote}${testDirNote}`,
       `run the qa-skills:pw-project-bootstrap skill, or write AGENTS.md in ${testDir} with the sections Project profile, Gate commands, Test conventions, Skills, Boundaries`,
     );
 
@@ -439,18 +482,30 @@ export async function runDoctor(options = {}) {
     checks["qa-skills"] = check("qa-skills", "qa-skills plugin", "recommended", "missing", `qa-skills is not listed in ${qaSkills.file}`, "install the qa-skills plugin in Claude Code: /plugin install qa-skills@<marketplace>");
   }
 
+  const dualTitle = "Two reviewer families for any author";
+  const addFamilyToPolicy = policy?.allowed_families ? " and add its family to allowed_families" : "";
   if (statusError) {
-    checks["dual-review"] = check("dual-review", "Two ready model families", "recommended", "unknown", "configuration failed to load", "fix the configuration error named in ready-profile, then run project_doctor again");
-  } else if (readyFamilies.length >= 2) {
-    checks["dual-review"] = check("dual-review", "Two ready model families", "recommended", "ok", `ready families: ${readyFamilies.join(", ")}`);
+    checks["dual-review"] = check("dual-review", dualTitle, "recommended", "unknown", "configuration failed to load", "fix the configuration error named in ready-profile, then run project_doctor again");
+  } else if (readyFamilies.length >= 3) {
+    checks["dual-review"] = check("dual-review", dualTitle, "recommended", "ok", `ready families: ${readyFamilies.join(", ")}; two reviewers of distinct families remain whatever the author's family`);
+  } else if (readyFamilies.length === 2) {
+    const [first, second] = readyFamilies;
+    checks["dual-review"] = check(
+      "dual-review",
+      dualTitle,
+      "recommended",
+      "missing",
+      `ready families: ${first}, ${second}; dual review works only when the author's model is from a third family; with an author from ${first} or ${second} only one independent reviewer remains`,
+      `make a profile of a third model family ready (coordinator_status lists the setup steps)${addFamilyToPolicy}`,
+    );
   } else {
     checks["dual-review"] = check(
       "dual-review",
-      "Two ready model families",
+      dualTitle,
       "recommended",
       "missing",
       `ready families: ${readyFamilies.join(", ") || "none"}; sensitive work needs two`,
-      `make a profile of a second model family ready (coordinator_status lists the setup steps)${policy?.allowed_families ? " and add its family to allowed_families" : ""}`,
+      `make a profile of a second model family ready (coordinator_status lists the setup steps)${addFamilyToPolicy}`,
     );
   }
 
@@ -460,7 +515,10 @@ export async function runDoctor(options = {}) {
   return {
     project_dir: projectDir,
     test_dir: testDir,
+    test_dir_exists: testDirExists,
     instruction_file: instructionFile,
+    instruction_files: sources.map((source) => source.path),
+    run_dir: runDirectory(env),
     ok: missingRequired.length === 0,
     missing_required: missingRequired,
     missing_recommended: missing("recommended"),

@@ -12,6 +12,7 @@ import {
   confineWorkingDirectory,
   loadConfig,
   resolveRunOutputPath,
+  runDirectory,
   status,
   writeRunOutput,
 } from "./providers.mjs";
@@ -142,7 +143,7 @@ function unknownFamilyReason(name, profile) {
 const tools = [
   {
     name: "project_doctor",
-    description: "Run this first, before route_qa_task or any ask_* call. Read-only check of the project's QA setup: instruction file sections, qa-coordinator.project.json policy, Playwright config, the qa-skills plugin and ready model families. If ok is false, dispatch nothing: show each missing_required check with its fix and offer to fix them with the user.",
+    description: "Run this first, before route_qa_task or any ask_* call. Read-only check of the project's QA setup: instruction file sections, qa-coordinator.project.json policy, Playwright config, the qa-skills plugin and ready model families; run_dir is the folder output_path must be inside. If ok is false, dispatch nothing: show each missing_required check with its fix and offer to fix them with the user.",
     inputSchema: {
       type: "object",
       properties: {
@@ -152,7 +153,7 @@ const tools = [
   },
   {
     name: "coordinator_status",
-    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, API key env presence, the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process). Never prints secret values.",
+    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, API key env presence, the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
     inputSchema: {
       type: "object",
       properties: {
@@ -314,6 +315,7 @@ export async function callTool(name, args = {}) {
     return {
       version: VERSION,
       ...st,
+      run_dir: runDirectory(process.env),
       ready_profiles: Object.entries(st.profiles).filter(([, p]) => p.ready).map(([k]) => k),
       calls_used: callsUsed(runId),
       max_calls_per_run: perRun,
