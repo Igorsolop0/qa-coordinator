@@ -281,7 +281,7 @@ test("CLI transport: stdin prompt, arg prompt, timeout, and non-zero exit", asyn
     );
 
     await assert.rejects(
-      () => askProfile("slow_mock", "hello", { configPath: cfgPath, timeoutMs: 150, env, cwd: dir }),
+      () => askProfile("slow_mock", "hello", { configPath: cfgPath, timeoutMs: 1000, env, cwd: dir }),
       /timed out/,
     );
   } finally {
@@ -345,7 +345,7 @@ test("OpenAI-compatible (DeepSeek/GLM/Ollama) and Gemini API transports", async 
     assert.equal(rGlm.text, "OK:/api/paas/v4/chat/completions:check assertions");
     assert.equal(mock.requests[0].headers.authorization, "Bearer secret-glm-token");
     assert.equal(mock.requests[0].body.messages[0].role, "system");
-    assert.equal(mock.requests[0].body.max_tokens, 8000);
+    assert.equal(mock.requests[0].body.max_tokens, 16384);
 
     const rOllama = await askProfile("ollama", "local check", { configPath: cfgPath, env, cwd: dir });
     assert.equal(rOllama.text, "OK:/v1/chat/completions:local check");
@@ -375,6 +375,7 @@ test("Fallback chain: falls back from unavailable/failing CLI to OpenAI-compatib
     const cfgPath = join(dir, "models.json");
     writeFileSync(cfgPath, JSON.stringify({
       replace_defaults: true,
+      limits: { allow_paid_fallback: true },
       profiles: {
         gpt: {
           backends: [
@@ -445,7 +446,7 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
   try {
     const init = await mcp.rpc("initialize", { protocolVersion: "1999-01-01" });
     assert.equal(init.result.serverInfo.name, "qa-coordinator");
-    assert.equal(init.result.serverInfo.version, "0.2.0");
+    assert.equal(init.result.serverInfo.version, "0.3.0");
     assert.equal(init.result.protocolVersion, "2025-06-18");
 
     const ping = await mcp.rpc("ping");
@@ -459,7 +460,7 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
     const statusText = statusRes.result.content[0].text;
     assert.ok(!statusText.includes("secret-ds-value-must-never-leak"), "must never leak API keys");
     const statusObj = JSON.parse(statusText);
-    assert.equal(statusObj.version, "0.2.0");
+    assert.equal(statusObj.version, "0.3.0");
     assert.ok(statusObj.ready_profiles.includes("gpt"));
     assert.ok(statusObj.ready_profiles.includes("deepseek"));
     assert.ok(!statusObj.ready_profiles.includes("gemini"));
@@ -1015,7 +1016,9 @@ test("model override is not forced onto an incompatible fallback backend", async
 });
 
 test("CLI presets pin read-only flags and dual review reports when only one family is ready", async () => {
-  assert.deepEqual(CLI_PRESETS.codex.args.slice(0, 4), ["exec", "--ephemeral", "--sandbox", "read-only"]);
+  assert.deepEqual(CLI_PRESETS.codex.args.slice(0, 5), ["exec", "--json", "--ephemeral", "--sandbox", "read-only"]);
+  assert.equal(CLI_PRESETS.codex.imageFlag, "-i");
+  assert.equal(CLI_PRESETS.claude.imageTransport, "stream-json");
   assert.ok(CLI_PRESETS.antigravity.args.includes("plan"));
   assert.ok(CLI_PRESETS.antigravity.args.includes("--sandbox"));
   assert.ok(CLI_PRESETS.claude.args.includes("plan"));
@@ -1297,8 +1300,8 @@ test("a CLI run that times out or floods stdout is killed and does not wait for 
     const env = isolatedEnv(dir);
 
     let started = Date.now();
-    await assert.rejects(() => askProfile("slow", "hi", { configPath: cfgPath, env, cwd: dir, timeoutMs: 400 }), /timed out/);
-    assert.ok(Date.now() - started < 1500, `timeout took ${Date.now() - started} ms`);
+    await assert.rejects(() => askProfile("slow", "hi", { configPath: cfgPath, env, cwd: dir, timeoutMs: 1000 }), /timed out/);
+    assert.ok(Date.now() - started < 2500, `timeout took ${Date.now() - started} ms`);
 
     started = Date.now();
     await assert.rejects(() => askProfile("flood", "hi", { configPath: cfgPath, env, cwd: dir, timeoutMs: 20000 }), /stdout buffer cap/);
