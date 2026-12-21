@@ -1009,3 +1009,10 @@ test("positional prompts are separated with --", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("route_qa_task rejects a lane named after an Object.prototype key", async () => {
+  await assert.rejects(
+    () => callTool("route_qa_task", { lane: "toString" }),
+    /unknown lane "toString"/,
+  );
+});

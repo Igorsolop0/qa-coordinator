@@ -4,17 +4,17 @@
 // All ask_* calls are report-only: reviewers return findings and never edit project files.
 
 import { createInterface } from "node:readline";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   askProfile,
-  confinePath,
+  confineWorkingDirectory,
   loadConfig,
-  runDirectory,
+  resolveRunOutputPath,
   status,
+  writeRunOutput,
 } from "./providers.mjs";
-import { confineWorkingDirectory, resolveRunOutputPath, writeRunOutput } from "./providers.mjs";
 import { runDoctor } from "./doctor.mjs";
 
 const VERSION = "0.2.0";
@@ -300,7 +300,9 @@ export async function callTool(name, args = {}) {
     if (!requested) {
       throw new Error(`lane is required; use one of ${Object.keys(LANES).join(", ")}`);
     }
-    const laneKey = LANES[requested] ? requested : LEGACY_ALIASES[requested];
+    const laneKey = Object.hasOwn(LANES, requested)
+      ? requested
+      : Object.hasOwn(LEGACY_ALIASES, requested) ? LEGACY_ALIASES[requested] : null;
     if (!laneKey) {
       throw new Error(`unknown lane "${requested}"; use one of ${Object.keys(LANES).join(", ")}`);
     }

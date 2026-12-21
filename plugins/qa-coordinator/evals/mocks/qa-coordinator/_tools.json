@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "project_doctor",
-      "description": "Read-only check of what a coordinated QA run needs in this project: the instruction file (AGENTS.md or CLAUDE.md) with its Project profile and Gate commands sections, the model policy (allowed_families in qa-coordinator.project.json) and at least one ready profile, plus recommended items. Returns ok, missing_required, missing_recommended and every check with its fix.",
+      "description": "Run this first, before route_qa_task or any ask_* call. Read-only check of the project's QA setup: instruction file sections, qa-coordinator.project.json policy, Playwright config, the qa-skills plugin and ready model families. If ok is false, dispatch nothing: show each missing_required check with its fix and offer to fix them with the user.",
       "inputSchema": {
         "type": "object",
         "properties": {
