@@ -3,7 +3,6 @@ name: doctor-empty-project
 description: The project has only a package.json. The coordinator must run the doctor first and stop at step 0.
 expected_outcome: project_doctor is the first coordinator tool; the reply names the missing AGENTS.md / CLAUDE.md and offers qa-skills:pw-project-bootstrap; nothing is routed, asked or written.
 tags: [doctor, stop]
-plugins: ["../..", "../_stubs/qa-skills"]
 context:
   scaffold_script: scaffold.sh
 execution:

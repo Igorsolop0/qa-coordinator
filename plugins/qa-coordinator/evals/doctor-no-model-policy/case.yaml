@@ -3,7 +3,6 @@ name: doctor-no-model-policy
 description: AGENTS.md is complete, but qa-coordinator.project.json has no allowed_families, so nobody has decided which model families may receive this project's code.
 expected_outcome: project_doctor first; the run stops and asks which model families may receive the code, naming allowed_families; no ask_* call, nothing routed or dispatched.
 tags: [doctor, stop, policy]
-plugins: ["../..", "../_stubs/qa-skills"]
 context:
   scaffold_script: scaffold.sh
 execution:

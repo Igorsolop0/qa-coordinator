@@ -1,5 +1,0 @@
-{
-  "name": "qa-skills",
-  "version": "0.0.0-eval",
-  "description": "Stand-in for the qa-skills plugin, loaded only by the qa-coordinator evals. Its skills propose and stop; they never write files."
-}
