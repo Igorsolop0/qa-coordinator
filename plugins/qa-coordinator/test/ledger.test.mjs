@@ -193,11 +193,9 @@ test("qa gate ledger records, verifies red/green, and finalizes PASS or BLOCKED"
         status: "pass",
         findings: [{ id: "r1", summary: "missing edge", status: "fixed" }],
       });
-      // Mark the earlier open finding fixed.
-      const ledger = JSON.parse(readFileSync(join(box.project, ".qa-runs", "run-1", "qa-ledger.json"), "utf8"));
-      ledger.steps.cross_review.findings = ledger.steps.cross_review.findings.map((f) => ({ ...f, status: "fixed" }));
-      ledger.steps.cross_review.status = "pass";
-      writeFileSync(join(box.project, ".qa-runs", "run-1", "qa-ledger.json"), JSON.stringify(ledger, null, 2));
+      const afterFix = JSON.parse(readFileSync(join(box.project, ".qa-runs", "run-1", "qa-ledger.json"), "utf8"));
+      assert.equal(afterFix.steps.cross_review.findings.length, 1);
+      assert.equal(afterFix.steps.cross_review.findings[0].status, "fixed");
       assert.equal((await callTool("qa_verify_step", { run_id: "run-1", step: "cross_review" })).ok, true);
 
       const pass = await callTool("qa_gate_finalize", { run_id: "run-1" });
@@ -272,6 +270,96 @@ test("direct ledger helpers verify a setup crash as not red", async () => {
     assert.equal(red.ok, false);
     const fin = await qaGateFinalize({ run_id: "red-run" }, { env: box.env });
     assert.equal(fin.verdict, "BLOCKED");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("stale verification, failing green runs, and frozen-test bypasses cannot PASS", async () => {
+  const box = sandbox();
+  try {
+    await qaGateStart({
+      run_id: "strict-run",
+      risk_tier: "low",
+      frozen_baseline_sha: box.sha,
+      frozen_test_files: ["spec.test.mjs"],
+    }, { env: box.env });
+    await qaRecordEvidence({
+      run_id: "strict-run",
+      step: "verify_green",
+      status: "pass",
+      commit_sha: box.sha,
+      exit_code: 0,
+      output: "ok",
+    }, { env: box.env });
+    assert.equal((await qaVerifyStep({ run_id: "strict-run", step: "verify_green" }, { env: box.env })).ok, true);
+    await qaRecordEvidence({
+      run_id: "strict-run",
+      step: "cross_review",
+      status: "pass",
+      output: "reviewed",
+    }, { env: box.env });
+    assert.equal((await qaVerifyStep({ run_id: "strict-run", step: "cross_review" }, { env: box.env })).ok, true);
+
+    await qaRecordEvidence({
+      run_id: "strict-run",
+      step: "verify_green",
+      status: "fail",
+      exit_code: 1,
+      output: "3 failed",
+    }, { env: box.env });
+    const stale = await qaGateFinalize({ run_id: "strict-run" }, { env: box.env });
+    assert.equal(stale.verdict, "BLOCKED");
+
+    const inherited = await qaVerifyStep({
+      run_id: "strict-run",
+      step: "verify_green",
+      exit_code: 1,
+      output: "3 failed",
+    }, { env: box.env });
+    assert.equal(inherited.ok, false);
+
+    await assert.rejects(
+      () => qaGateStart({ run_id: "bad-sha", frozen_baseline_sha: "--output=/tmp/x" }, { env: box.env }),
+      /commit id/,
+    );
+    await qaRecordEvidence({
+      run_id: "strict-run",
+      step: "verify_green",
+      frozen_test_files: [],
+      frozen_baseline_sha: box.sha,
+    }, { env: box.env });
+    const ledger = JSON.parse(readFileSync(join(box.project, ".qa-runs", "strict-run", "qa-ledger.json"), "utf8"));
+    assert.deepEqual(ledger.frozen_test_files, ["spec.test.mjs"]);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("verify_red rejects mocha and TAP setup crashes even when runner words appear", async () => {
+  const box = sandbox();
+  try {
+    await qaGateStart({ run_id: "crash-run", risk_tier: "high" }, { env: box.env });
+    await qaRecordEvidence({
+      run_id: "crash-run",
+      step: "verify_red",
+      status: "fail",
+      exit_code: 1,
+      command: "npx mocha expect-login.spec.ts",
+      output: "1 failing\n Error: Request failed with status code 401",
+    }, { env: box.env });
+    const mocha = await qaVerifyStep({ run_id: "crash-run", step: "verify_red" }, { env: box.env });
+    assert.equal(mocha.ok, false);
+
+    await qaRecordEvidence({
+      run_id: "crash-run",
+      step: "verify_red",
+      status: "fail",
+      exit_code: 1,
+      output: "not ok 1 - login\nError: connect ECONNREFUSED",
+    }, { env: box.env });
+    const tap = await qaVerifyStep({ run_id: "crash-run", step: "verify_red" }, { env: box.env });
+    assert.equal(tap.ok, false);
   } finally {
     box.cleanup();
   }

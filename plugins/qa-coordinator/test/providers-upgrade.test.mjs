@@ -265,7 +265,10 @@ test("images on Codex use -i and Claude uses stream-json with magic-byte MIME ch
       { prompt: "look", images: [{ path: image, type: "image/png", data: PNG.toString("base64") }] },
     );
     assert.ok(claude.args.includes("--input-format"));
-    assert.ok(claude.args.includes("stream-json"));
+    assert.equal(claude.args[claude.args.indexOf("--input-format") + 1], "stream-json");
+    assert.equal(claude.args[claude.args.indexOf("--output-format") + 1], "stream-json");
+    assert.ok(claude.args.includes("--verbose"));
+    assert.equal(claude.args.includes("json"), false);
     const payload = JSON.parse(claude.stdinData);
     assert.equal(payload.message.content[1].source.media_type, "image/png");
     assert.equal(detectImageType(PNG), "image/png");
@@ -413,6 +416,100 @@ process.stdout.write("CLI_OK");
     assert.equal(report.checks.find((c) => c.id === "project-profile").severity, "recommended");
     assert.equal(report.checks.find((c) => c.id === "gate-commands").status, "ok");
     assert.equal(loadConfig({ env: { HOME: home, QA_COORDINATOR_PROJECT_DIR: project, QA_COORDINATOR_CONFIG: join(dir, "models.json") } }).config.policy.gate_commands[0], "npm test");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("missing CLI does not block a ready paid API when that API is the usable backend", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-api-only-")));
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: "API_OK" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const cfgPath = join(dir, "models.json");
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        gpt: {
+          family: "openai",
+          backends: [
+            { id: "codex-cli", transport: "cli", command: "definitely-missing-codex-xyz", family: "openai" },
+            { id: "openai-api", transport: "openai-compatible", base_url: `http://127.0.0.1:${server.address().port}/v1`, api_key_env: "TEST_KEY", model: "gpt-x", family: "openai" },
+          ],
+        },
+      },
+    }));
+    const env = { ...isolatedEnv(dir), TEST_KEY: "paid-key-value" };
+    const st = await status({ configPath: cfgPath, env });
+    assert.equal(st.profiles.gpt.ready, true);
+    const result = await askProfile("gpt", "review", { configPath: cfgPath, env, cwd: dir, retryBackoffMs: 0 });
+    assert.equal(result.backend, "openai-api");
+    assert.equal(result.text, "API_OK");
+    assert.equal(requests.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gemini-cli keeps GEMINI_API_KEY for env authentication and probes", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-gem-env-")));
+  clearAuthCache();
+  try {
+    const cli = writeCli(join(dir, "gemini"), `#!/usr/bin/env node
+if (process.argv[2] === "auth") {
+  if (!process.env.GEMINI_API_KEY) process.exit(1);
+  process.stdout.write("Logged in using api key");
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ response: process.env.GEMINI_API_KEY ? "GEMINI_ENV_OK" : "NO_KEY" }));
+`);
+    const cfgPath = join(dir, "models.json");
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      profiles: {
+        gemini: {
+          family: "google",
+          backends: [{ id: "gemini-cli", transport: "cli", command: cli, preset: "gemini-cli", args: [], promptMode: "stdin", family: "google", authProbe: ["auth", "status"] }],
+        },
+      },
+    }));
+    const env = { ...isolatedEnv(dir), PATH: `${dir}${delimiter}${nodeDir}`, GEMINI_API_KEY: "gem-env-secret" };
+    const st = await status({ configPath: cfgPath, env });
+    assert.equal(st.profiles.gemini.ready, true, JSON.stringify(st.profiles.gemini));
+    const result = await askProfile("gemini", "review", { configPath: cfgPath, env, cwd: dir, retryBackoffMs: 0 });
+    assert.equal(result.text, "GEMINI_ENV_OK");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI timeouts are not retried", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-noretry-")));
+  try {
+    const counter = join(dir, "count");
+    writeFileSync(counter, "0");
+    const cli = writeCli(join(dir, "slow-cli"), `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(counter)}, String(Number(fs.readFileSync(${JSON.stringify(counter)}, "utf8")) + 1));
+setTimeout(() => process.stdout.write("LATE"), 5000);
+`);
+    const cfgPath = join(dir, "models.json");
+    writeFileSync(cfgPath, JSON.stringify({
+      replace_defaults: true,
+      limits: { max_retries: 2, retry_backoff_ms: 0 },
+      profiles: { gpt: { family: "openai", backends: [{ id: "slow", transport: "cli", command: cli, args: [], promptMode: "stdin", family: "openai" }] } },
+    }));
+    await assert.rejects(
+      () => askProfile("gpt", "review", { configPath: cfgPath, env: isolatedEnv(dir), cwd: dir, timeoutMs: 200, retryBackoffMs: 0 }),
+      /timed out/,
+    );
+    assert.equal(readFileSync(counter, "utf8"), "1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

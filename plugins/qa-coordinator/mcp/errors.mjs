@@ -13,7 +13,7 @@ export const ERROR_CODES = {
 
 const AUTH_RE = /\b(401|403|unauthori[sz]ed|auth(?:entication)? expired|invalid api key|token expired|session expired)\b/i;
 const RATE_RE = /\b(429|rate[- ]?limit(?:ed)?|too many requests|quota exceeded)\b/i;
-const TRANSIENT_RE = /\b(503|502|504|econnreset|etimedout|eai_again|enotfound|socket hang up|timed out|timeout|network|temporarily unavailable|connection reset)\b/i;
+const TRANSIENT_RE = /\b(503|502|504|econnreset|eai_again|enotfound|socket hang up|network|temporarily unavailable|connection reset)\b/i;
 const UNSUPPORTED_RE = /\b(unsupported|does not accept image|image attachments|capability)\b/i;
 const CONFIG_RE = /\b(configuration error|not configured|no model configured|unknown profile|base_url is not)\b/i;
 
@@ -38,7 +38,8 @@ export function classifyError(err) {
   return err.code || null;
 }
 
-export function isRetryable(code) {
+export function isRetryable(code, err) {
+  if (err && err.retryable === false) return false;
   return code === ERROR_CODES.RATE_LIMITED || code === ERROR_CODES.TRANSIENT_NETWORK;
 }
 
@@ -57,7 +58,7 @@ export async function withRetries(fn, options = {}) {
     } catch (err) {
       last = err;
       const code = classifyError(err);
-      if (!isRetryable(code) || attempt === retries) {
+      if (!isRetryable(code, err) || attempt === retries) {
         if (code && !err.code) err.code = code;
         throw err;
       }

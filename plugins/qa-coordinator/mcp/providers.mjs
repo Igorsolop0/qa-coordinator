@@ -971,9 +971,17 @@ export function scrubbedEnv(env, backend, options = {}) {
     if (value) out[key] = value;
   }
   for (const key of STRIPPED_SESSION_ENV) delete out[key];
-  const authMode = options.authMode || backend?.authMode || "subscription";
+  const geminiCli = backend?.preset === "gemini-cli" || backend?.command === "gemini";
+  const derivedGeminiMode = geminiCli
+    ? (envValue(env, "GOOGLE_GENAI_USE_VERTEXAI") || envValue(env, "GOOGLE_CLOUD_PROJECT")
+      ? "cloud"
+      : (envValue(env, "GEMINI_API_KEY") || envValue(env, "GOOGLE_API_KEY") ? "api_key" : null))
+    : null;
+  const requestedMode = options.authMode && options.authMode !== "unknown" ? options.authMode : null;
+  const authMode = requestedMode || backend?.authMode || derivedGeminiMode || "subscription";
   const apiKeyMode = authMode === "api_key";
-  if (apiKeyMode && (backend?.preset === "gemini-cli" || backend?.command === "gemini")) {
+  const cloudMode = authMode === "cloud";
+  if ((apiKeyMode || cloudMode || options.probe) && geminiCli) {
     for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI"]) {
       const value = envValue(env, key);
       if (value) out[key] = value;
@@ -987,8 +995,11 @@ export function scrubbedEnv(env, backend, options = {}) {
     const value = envValue(env, "OPENAI_API_KEY");
     if (value) out.OPENAI_API_KEY = value;
   }
-  if (!apiKeyMode) {
-    for (const key of PAID_API_KEY_ENV) delete out[key];
+  if (!apiKeyMode && !cloudMode) {
+    for (const key of PAID_API_KEY_ENV) {
+      if (geminiCli && (options.probe || derivedGeminiMode)) continue;
+      delete out[key];
+    }
   }
   // Keep HOME as the real home so macOS Keychain subscription login keeps working.
   // CLAUDE_CONFIG_DIR is forwarded above and never replaces HOME.
@@ -1091,7 +1102,7 @@ export function clearAuthCache() {
 }
 
 async function runAuthProbe(commandPath, backend, env, timeoutMs) {
-  const result = await spawnCaptured(commandPath, backend.authProbe, { env: scrubbedEnv(env, backend), timeoutMs });
+  const result = await spawnCaptured(commandPath, backend.authProbe, { env: scrubbedEnv(env, backend, { probe: true }), timeoutMs });
   if (result.error) return { state: "spawn-error", code: result.error.code || result.error.message, authMode: "unknown" };
   if (result.timedOut) return { state: "timeout", timeoutMs, authMode: "unknown" };
   if (backend.authProbeKind === "opencode-list") {
@@ -1435,8 +1446,13 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
 
   if (useClaudeStream) {
     const formatIdx = expandedArgs.indexOf("--output-format");
-    if (formatIdx >= 0) expandedArgs.splice(formatIdx, 0, "--input-format", "stream-json");
-    else expandedArgs.push("--input-format", "stream-json", "--output-format", "json");
+    if (formatIdx >= 0) expandedArgs[formatIdx + 1] = "stream-json";
+    else expandedArgs.push("--output-format", "stream-json");
+    if (!expandedArgs.includes("--input-format")) {
+      const outIdx = expandedArgs.indexOf("--output-format");
+      expandedArgs.splice(outIdx, 0, "--input-format", "stream-json");
+    }
+    if (!expandedArgs.includes("--verbose")) expandedArgs.push("--verbose");
   }
 
   const prefixArgs = [];
@@ -1498,13 +1514,13 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (err) {
-      rejectPromise(codedError(`failed to spawn "${backend.command}": ${err.message}`, "TRANSIENT_NETWORK"));
+      rejectPromise(codedError(`failed to spawn "${backend.command}": ${err.message}`, "CONFIG_ERROR", { retryable: false }));
       return;
     }
 
     timer = setTimeout(() => {
       terminate(child);
-      settle(rejectPromise, codedError(`CLI "${backend.command}" timed out after ${Math.round(timeoutMs / 1000)}s`, "TRANSIENT_NETWORK"));
+      settle(rejectPromise, codedError(`CLI "${backend.command}" timed out after ${Math.round(timeoutMs / 1000)}s`, "TRANSIENT_NETWORK", { retryable: false }));
     }, timeoutMs);
 
     child.stdout.setEncoding("utf8");
@@ -1526,7 +1542,7 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
     child.stdin.on("error", () => {});
 
     child.on("error", (err) => {
-      settle(rejectPromise, codedError(`failed to spawn "${backend.command}": ${err.message}`, classifyError(err) || "TRANSIENT_NETWORK"));
+      settle(rejectPromise, codedError(`failed to spawn "${backend.command}": ${err.message}`, classifyError(err) || "CONFIG_ERROR", { retryable: false }));
     });
 
     child.on("close", (code, signal) => {
@@ -1541,7 +1557,7 @@ function runCliBackend(backend, { prompt, system, model, timeoutMs, cwd, env, im
       const parsed = parseCliOutput(stdout);
       const text = parsed.text;
       if (!text) {
-        return settle(rejectPromise, codedError(`CLI "${backend.command}" returned empty output`, "TRANSIENT_NETWORK"));
+        return settle(rejectPromise, codedError(`CLI "${backend.command}" returned empty output`, "TRANSIENT_NETWORK", { retryable: false }));
       }
       const usage = { ...parsed.usage };
       if (parsed.cost !== undefined) usage.cost = parsed.cost;
@@ -1725,7 +1741,7 @@ export async function askProfile(profileName, prompt, options = {}) {
   const allowPaid = options.allowPaidFallback ?? config.policy.allow_paid_fallback ?? Boolean(limits.allow_paid_fallback);
   const retries = options.maxRetries ?? limits.max_retries ?? 2;
   const backoffMs = options.retryBackoffMs ?? limits.retry_backoff_ms ?? 200;
-  const hasUnpaid = profile.backends.some((backend) => !isPaidBackend(backend));
+  const hasUnpaid = profile.backends.some((backend) => !isPaidBackend(backend) && (backend.transport !== "cli" || Boolean(findBinary(backend.command, env))));
   const errors = blocked.map(({ backend, reason }) => ({
     backend: backend.id,
     transport: backend.transport,

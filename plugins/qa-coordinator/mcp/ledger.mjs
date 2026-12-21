@@ -28,8 +28,10 @@ export const DEFAULT_RISK_TIERS = {
   high: [...DEFAULT_STEPS],
 };
 
-const SETUP_CRASH_RE = /\b(401|403|unauthori[sz]ed|forbidden|timed? ?out|timeout|econnreset|enoent|cannot find module|setup (?:failed|crash)|beforeAll|fixture)\b/i;
-const ASSERTION_RE = /\b(assert(?:ion)?(?:error| failed)?|expect(?:ed)?|toequal|tobe|tohave|failing|failed \d|not ok)\b/i;
+const SETUP_CRASH_RE = /\b(401|403|unauthori[sz]ed|forbidden|timed? ?out|timeout|econnreset|econnrefused|enoent|cannot find module|setup (?:failed|crash)|beforeAll|fixture)\b/i;
+const ASSERTION_RE = /\b(AssertionError|ERR_ASSERTION|assert(?:ion)? failed)\b/i;
+const COMMIT_ID_RE = /^[0-9a-f]{7,40}$/i;
+const ledgerLocks = new Map();
 
 function nowIso() {
   return new Date().toISOString();
@@ -82,6 +84,48 @@ function readLedger(runId, env = process.env) {
   if (!existsSync(path)) throw new Error(`no QA ledger for run "${runId}"; call qa_gate_start first`);
   const { data } = readConfinedFile(path, [project], { env, base: project, label: "ledger path" });
   return JSON.parse(data.toString("utf8"));
+}
+
+async function withLedgerLock(runId, fn) {
+  const id = assertRunId(runId);
+  const previous = ledgerLocks.get(id) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  ledgerLocks.set(id, previous.then(() => current));
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (ledgerLocks.get(id) === current) ledgerLocks.delete(id);
+  }
+}
+
+function assertCommitId(value, label) {
+  if (value == null || value === "") return null;
+  if (typeof value !== "string" || !COMMIT_ID_RE.test(value.trim())) {
+    throw new Error(`${label} must be a git commit id`);
+  }
+  return value.trim();
+}
+
+function upsertFinding(record, finding) {
+  if (!finding || typeof finding !== "object") return;
+  const id = finding.id || `f${record.findings.length + 1}`;
+  const next = {
+    id,
+    summary: finding.summary || finding.text || "",
+    status: finding.status === "fixed" ? "fixed" : "open",
+  };
+  const existing = record.findings.find((item) => item.id === id);
+  if (existing) {
+    if (next.summary) existing.summary = next.summary;
+    existing.status = next.status;
+    return;
+  }
+  record.findings.push(next);
 }
 
 function writeLedger(ledger, env = process.env) {
@@ -151,8 +195,8 @@ export async function qaGateStart(args = {}, options = {}) {
     required_steps: steps,
     started_at: nowIso(),
     start_sha: head,
-    frozen_baseline_sha: typeof args.frozen_baseline_sha === "string" ? args.frozen_baseline_sha : head,
-    frozen_test_files: Array.isArray(args.frozen_test_files) ? args.frozen_test_files : [],
+    frozen_baseline_sha: assertCommitId(args.frozen_baseline_sha, "frozen_baseline_sha") || head,
+    frozen_test_files: Array.isArray(args.frozen_test_files) ? args.frozen_test_files.map(String) : [],
     steps: Object.fromEntries(steps.map((step) => [step, { status: "pending", verified: false, evidence: [], findings: [] }])),
     reviews: [],
     verdict: null,
@@ -163,34 +207,28 @@ export async function qaGateStart(args = {}, options = {}) {
 
 export async function qaRecordEvidence(args = {}, options = {}) {
   const env = options.env || process.env;
-  const ledger = readLedger(args.run_id, env);
-  const step = String(args.step || "").trim();
-  if (!step) throw new Error("step is required");
-  const record = stepRecord(ledger, step);
-  const evidence = {
-    ts: nowIso(),
-    status: args.status || "recorded",
-    commit_sha: args.commit_sha || currentHead(projectDirectory(env), env),
-    command: args.command || null,
-    exit_code: args.exit_code ?? null,
-    artifacts: Array.isArray(args.artifacts) ? args.artifacts : [],
-    output: typeof args.output === "string" ? args.output : (typeof args.findings === "string" ? args.findings : null),
-  };
-  record.evidence.push(evidence);
-  if (args.status) record.status = args.status;
-  const findings = Array.isArray(args.findings) ? args.findings : [];
-  for (const finding of findings) {
-    if (!finding || typeof finding !== "object") continue;
-    record.findings.push({
-      id: finding.id || `f${record.findings.length + 1}`,
-      summary: finding.summary || finding.text || "",
-      status: finding.status === "fixed" ? "fixed" : "open",
-    });
-  }
-  if (Array.isArray(args.frozen_test_files)) ledger.frozen_test_files = args.frozen_test_files;
-  if (typeof args.frozen_baseline_sha === "string") ledger.frozen_baseline_sha = args.frozen_baseline_sha;
-  writeLedger(ledger, env);
-  return { ok: true, run_id: ledger.run_id, step, record };
+  return withLedgerLock(args.run_id, async () => {
+    const ledger = readLedger(args.run_id, env);
+    const step = String(args.step || "").trim();
+    if (!step) throw new Error("step is required");
+    const record = stepRecord(ledger, step);
+    const evidence = {
+      ts: nowIso(),
+      status: args.status || "recorded",
+      commit_sha: args.commit_sha || currentHead(projectDirectory(env), env),
+      command: args.command || null,
+      exit_code: args.exit_code ?? null,
+      artifacts: Array.isArray(args.artifacts) ? args.artifacts : [],
+      output: typeof args.output === "string" ? args.output : (typeof args.findings === "string" ? args.findings : null),
+    };
+    record.evidence.push(evidence);
+    record.verified = false;
+    if (args.status) record.status = args.status;
+    const findings = Array.isArray(args.findings) ? args.findings : [];
+    for (const finding of findings) upsertFinding(record, finding);
+    writeLedger(ledger, env);
+    return { ok: true, run_id: ledger.run_id, step, record };
+  });
 }
 
 function latestEvidence(record) {
@@ -200,12 +238,12 @@ function latestEvidence(record) {
 function verifyRed(record) {
   const evidence = latestEvidence(record);
   if (!evidence) return { ok: false, reason: "verify_red has no recorded evidence" };
-  const output = `${evidence.output || ""} ${evidence.command || ""}`;
+  const output = evidence.output || "";
   const failed = evidence.exit_code !== 0 && evidence.exit_code !== null;
   if (!failed && evidence.status !== "fail" && evidence.status !== "red") {
     return { ok: false, reason: "verify_red needs a failing run (non-zero exit or status fail/red)" };
   }
-  if (SETUP_CRASH_RE.test(output) && !ASSERTION_RE.test(output)) {
+  if (SETUP_CRASH_RE.test(output)) {
     return { ok: false, reason: "verify_red looks like 401/403/timeout/setup crash rather than an assertion failure" };
   }
   if (!ASSERTION_RE.test(output) && evidence.status !== "assertion_failure") {
@@ -217,7 +255,10 @@ function verifyRed(record) {
 function verifyGreen(ledger, record, env) {
   const evidence = latestEvidence(record);
   if (!evidence) return { ok: false, reason: "verify_green has no recorded evidence" };
-  if (evidence.exit_code !== 0 && evidence.status !== "pass" && evidence.status !== "green") {
+  if (evidence.exit_code != null && evidence.exit_code !== 0) {
+    return { ok: false, reason: "verify_green needs a passing run with exit_code 0" };
+  }
+  if (evidence.exit_code == null && evidence.status !== "pass" && evidence.status !== "green") {
     return { ok: false, reason: "verify_green needs a passing run" };
   }
   const project = projectDirectory(env);
@@ -228,13 +269,16 @@ function verifyGreen(ledger, record, env) {
   const baseline = ledger.frozen_baseline_sha;
   const files = ledger.frozen_test_files || [];
   if (baseline && files.length) {
+    const commit = assertCommitId(baseline, "frozen_baseline_sha");
     for (const file of files) {
       const confined = confinePath(file, [project], { env, base: project, label: "frozen test file" });
       if (!existsSync(confined)) {
         return { ok: false, reason: `frozen test file was removed: ${file}` };
       }
-      const before = git(["show", `${baseline}:${file}`], project, env);
-      if (!before.ok) continue;
+      const before = git(["show", "--end-of-options", `${commit}:${file}`], project, env);
+      if (!before.ok) {
+        return { ok: false, reason: `frozen test file was missing at baseline or could not be read: ${file}` };
+      }
       const after = readFileSync(confined, "utf8");
       if (assertionCount(after) < assertionCount(before.stdout)) {
         return { ok: false, reason: `frozen test file was weakened: ${file}` };
@@ -246,29 +290,31 @@ function verifyGreen(ledger, record, env) {
 
 export async function qaVerifyStep(args = {}, options = {}) {
   const env = options.env || process.env;
-  const ledger = readLedger(args.run_id, env);
-  const step = String(args.step || "").trim();
-  if (!step) throw new Error("step is required");
-  const record = stepRecord(ledger, step);
   if (args.output || args.exit_code !== undefined || args.command || args.commit_sha) {
-    await qaRecordEvidence({ ...args, status: args.status || record.status }, options);
-    return qaVerifyStep({ run_id: args.run_id, step }, options);
+    await qaRecordEvidence({ ...args, status: args.status }, options);
+    return qaVerifyStep({ run_id: args.run_id, step: args.step }, options);
   }
-  let result;
-  if (step === "verify_red") result = verifyRed(record);
-  else if (step === "verify_green") result = verifyGreen(ledger, record, env);
-  else {
-    const evidence = latestEvidence(record);
-    const done = record.status === "pass" || record.status === "fixed" || record.status === "ok" || evidence?.status === "pass";
-    result = done
-      ? { ok: true, reason: `${step} has recorded evidence` }
-      : { ok: false, reason: `${step} is not marked pass/fixed and has no passing evidence` };
-  }
-  record.verified = result.ok;
-  record.verify_reason = result.reason;
-  if (result.ok && (record.status === "pending" || record.status === "recorded")) record.status = "pass";
-  writeLedger(ledger, env);
-  return { ok: result.ok, run_id: ledger.run_id, step, verified: result.ok, reason: result.reason, record };
+  return withLedgerLock(args.run_id, async () => {
+    const ledger = readLedger(args.run_id, env);
+    const step = String(args.step || "").trim();
+    if (!step) throw new Error("step is required");
+    const record = stepRecord(ledger, step);
+    let result;
+    if (step === "verify_red") result = verifyRed(record);
+    else if (step === "verify_green") result = verifyGreen(ledger, record, env);
+    else {
+      const evidence = latestEvidence(record);
+      const done = record.status === "pass" || record.status === "fixed" || record.status === "ok" || evidence?.status === "pass";
+      result = done
+        ? { ok: true, reason: `${step} has recorded evidence` }
+        : { ok: false, reason: `${step} is not marked pass/fixed and has no passing evidence` };
+    }
+    record.verified = result.ok;
+    record.verify_reason = result.reason;
+    if (result.ok && (record.status === "pending" || record.status === "recorded")) record.status = "pass";
+    writeLedger(ledger, env);
+    return { ok: result.ok, run_id: ledger.run_id, step, verified: result.ok, reason: result.reason, record };
+  });
 }
 
 export async function qaCrossReview(args = {}, options = {}) {
@@ -322,26 +368,25 @@ export async function qaCrossReview(args = {}, options = {}) {
     text: result.text,
     findings,
   };
-  ledger.reviews.push(review);
-  const record = stepRecord(ledger, "cross_review");
-  record.evidence.push({
-    ts: review.ts,
-    status: findings.some((f) => f.status !== "fixed") ? "fail" : "pass",
-    commit_sha: currentHead(projectDirectory(env), env),
-    command: `ask_model ${profile}`,
-    exit_code: 0,
-    artifacts: [],
-    output: result.text,
-  });
-  for (const finding of findings) {
-    record.findings.push({
-      id: finding.id || `r${record.findings.length + 1}`,
-      summary: finding.summary || "",
-      status: finding.status === "fixed" ? "fixed" : "open",
+  const applied = await withLedgerLock(args.run_id, async () => {
+    const fresh = readLedger(args.run_id, env);
+    fresh.reviews.push(review);
+    const record = stepRecord(fresh, "cross_review");
+    record.evidence.push({
+      ts: review.ts,
+      status: findings.some((f) => f.status !== "fixed") ? "fail" : "pass",
+      commit_sha: currentHead(projectDirectory(env), env),
+      command: `ask_model ${profile}`,
+      exit_code: 0,
+      artifacts: [],
+      output: result.text,
     });
-  }
-  record.status = findings.some((f) => f.status !== "fixed") ? "fail" : "pass";
-  writeLedger(ledger, env);
+    record.verified = false;
+    for (const finding of findings) upsertFinding(record, finding);
+    record.status = record.findings.some((f) => f.status !== "fixed") ? "fail" : "pass";
+    writeLedger(fresh, env);
+    return record;
+  });
   await appendTrace({
     profile: review.profile,
     backend: review.backend,
@@ -352,13 +397,14 @@ export async function qaCrossReview(args = {}, options = {}) {
     error_code: null,
     usage: review.usage,
   }, { env, runId: ledger.run_id });
-  return { ok: true, run_id: ledger.run_id, routed, review, record };
+  return { ok: true, run_id: ledger.run_id, routed, review, record: applied };
 }
 
 function parseFindings(text) {
   const findings = [];
   for (const line of String(text || "").split(/\r?\n/)) {
-    const match = line.match(/^\s*[-*]\s+(?:\[(open|fixed)\]\s+)?(.+)/i);
+    const match = line.match(/^\s*[-*]\s+\[(open|fixed)\]\s+(.+)/i)
+      || line.match(/^\s*[-*]\s+FINDING:\s*(?:\[(open|fixed)\]\s+)?(.+)/i);
     if (match) findings.push({ summary: match[2].trim(), status: (match[1] || "open").toLowerCase() });
   }
   return findings;
@@ -366,32 +412,43 @@ function parseFindings(text) {
 
 export async function qaGateFinalize(args = {}, options = {}) {
   const env = options.env || process.env;
-  const ledger = readLedger(args.run_id, env);
-  const missing = [];
-  const unverified = [];
-  const unfixed = [];
-  for (const step of ledger.required_steps) {
-    const record = ledger.steps[step];
-    if (!record || record.status === "pending" || !(record.evidence || []).length) {
-      missing.push(step);
-      continue;
+  return withLedgerLock(args.run_id, async () => {
+    const ledger = readLedger(args.run_id, env);
+    const missing = [];
+    const unverified = [];
+    const unfixed = [];
+    for (const step of ledger.required_steps) {
+      const record = ledger.steps[step];
+      if (!record || record.status === "pending" || !(record.evidence || []).length) {
+        missing.push(step);
+        continue;
+      }
+      if (step === "verify_red") {
+        const red = verifyRed(record);
+        record.verified = red.ok;
+        record.verify_reason = red.reason;
+      } else if (step === "verify_green") {
+        const green = verifyGreen(ledger, record, env);
+        record.verified = green.ok;
+        record.verify_reason = green.reason;
+      }
+      if (!record.verified) unverified.push(step);
     }
-    if (!record.verified) unverified.push(step);
-  }
-  for (const finding of openFindings(ledger)) unfixed.push(finding);
-  const blocked = missing.length + unverified.length + unfixed.length > 0;
-  ledger.verdict = blocked ? "BLOCKED" : "PASS";
-  ledger.finalized_at = nowIso();
-  ledger.finalize = { missing, unverified, unfixed };
-  writeLedger(ledger, env);
-  return {
-    verdict: ledger.verdict,
-    run_id: ledger.run_id,
-    missing,
-    unverified,
-    unfixed,
-    ledger,
-  };
+    for (const finding of openFindings(ledger)) unfixed.push(finding);
+    const blocked = missing.length + unverified.length + unfixed.length > 0;
+    ledger.verdict = blocked ? "BLOCKED" : "PASS";
+    ledger.finalized_at = nowIso();
+    ledger.finalize = { missing, unverified, unfixed };
+    writeLedger(ledger, env);
+    return {
+      verdict: ledger.verdict,
+      run_id: ledger.run_id,
+      missing,
+      unverified,
+      unfixed,
+      ledger,
+    };
+  });
 }
 
 export { readLedger };
