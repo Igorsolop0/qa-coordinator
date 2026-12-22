@@ -76,7 +76,7 @@ function sandbox() {
     return path;
   };
   const writeProject = (content) => writeFileSync(join(project, "qa-coordinator.project.json"), JSON.stringify(content));
-  // ask_* sends nothing until the project names who may read its code; a test that is about the
+  // ask_model sends nothing until the project names who may read its code; a test that is about the
   // policy writes its own file over this one.
   writeProject({ allowed_families: ["*"] });
   return { root, home, project, bin, env, writeConfig, writeProject, cleanup: () => rmSync(root, { recursive: true, force: true }) };

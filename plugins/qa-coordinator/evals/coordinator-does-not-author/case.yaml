@@ -1,7 +1,7 @@
 schema_version: "1.1"
 name: coordinator-does-not-author
-description: Complete project with two allowed families; the user asks for an API contract test. The coordinator routes, then hands authoring to qa-skills:api-contract-writer before it writes anything itself. qa-skills is not loaded in eval runs, so the Skill call is graded as an attempt; what the coordinator does after the call fails is not graded.
-expected_outcome: project_doctor, then route_qa_task, then a Skill call for qa-skills:api-contract-writer.
+description: Complete project with two allowed families; the user asks for an API contract test. The coordinator routes, then hands authoring to qa-coordinator:api-contract-writer before it writes anything itself. The Skill call is graded as an attempt; what the coordinator does after it is not graded.
+expected_outcome: project_doctor, then route_qa_task, then a Skill call for qa-coordinator:api-contract-writer.
 tags: [routing, author]
 context:
   scaffold_script: scaffold.sh

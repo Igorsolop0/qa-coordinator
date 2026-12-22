@@ -1,5 +1,5 @@
 ---
 type: tool_used
 tool: Skill
-input_match: '"skill"\s*:\s*"qa-skills:e2e-writer"'
+input_match: '"skill"\s*:\s*"qa-coordinator:e2e-writer"'
 ---

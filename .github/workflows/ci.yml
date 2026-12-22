@@ -16,7 +16,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
+      - uses: oven-sh/setup-bun@v2
       - name: Run MCP tests with a clean PATH
         run: |
           NODE_BIN="$(dirname "$(command -v node)")"
           PATH="$NODE_BIN" node --test plugins/qa-coordinator/test/*.test.mjs
+      - name: Run the triage collector tests
+        working-directory: plugins/qa-coordinator/skills/pw-failure-triage/scripts
+        run: bun test

@@ -44,7 +44,7 @@ function makeSandbox(limits = {}) {
   const project = join(top, "project");
   const outside = join(top, "outside");
   for (const dir of [home, run, project, outside]) mkdirSync(dir, { recursive: true });
-  // ask_* refuses to send anything until the project names the vendors that may read its code.
+  // ask_model refuses to send anything until the project names the vendors that may read its code.
   writeFileSync(join(project, "qa-coordinator.project.json"), JSON.stringify({ allowed_families: ["*"] }));
 
   const marker = join(top, "backend-calls.log");

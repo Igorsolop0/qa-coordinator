@@ -1,16 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { askProfile, loadConfig } from "../mcp/providers.mjs";
-import { BUNDLED_SKILLS } from "../mcp/doctor.mjs";
 
-const here = resolve(fileURLToPath(import.meta.url), "..");
-const pluginSkills = resolve(here, "..", "skills");
-const rootSkills = resolve(here, "..", "..", "..", "skills");
 
 function project(policy) {
   const top = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-lean-")));
@@ -68,28 +64,6 @@ test("an OpenAI-compatible answer cut by finish_reason length says to raise the 
   } finally {
     server.close();
     rmSync(box.top, { recursive: true, force: true });
-  }
-});
-
-function files(dir) {
-  return readdirSync(dir, { recursive: true })
-    .map((name) => join(dir, name))
-    .filter((path) => statSync(path).isFile())
-    .map((path) => relative(dir, path))
-    .sort();
-}
-
-// The seven skills live twice in the repository: skills/ for the qa-skills plugin, and inside this
-// plugin so that one install brings everything. The copies must stay identical. An installed plugin
-// has no repository root next to it, so the check runs only in a checkout.
-test("bundled skills are identical to the repository's skills/", { skip: !existsSync(rootSkills) && "no repository checkout" }, () => {
-  for (const name of BUNDLED_SKILLS) {
-    const a = join(rootSkills, name);
-    const b = join(pluginSkills, name);
-    assert.deepEqual(files(b), files(a), `${name}: file list differs; copy skills/${name} into plugins/qa-coordinator/skills/`);
-    for (const file of files(a)) {
-      assert.ok(readFileSync(join(a, file)).equals(readFileSync(join(b, file))), `${name}/${file} differs; copy skills/${name} into plugins/qa-coordinator/skills/`);
-    }
   }
 });
 

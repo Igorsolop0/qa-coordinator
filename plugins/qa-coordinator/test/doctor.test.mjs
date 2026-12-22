@@ -50,7 +50,7 @@ One behaviour per test.
 ## Skills
 | Task | Skill |
 |---|---|
-| API tests | qa-skills:api-contract-writer |
+| API tests | qa-coordinator:api-contract-writer |
 
 ## Boundaries
 Never edit application code.
@@ -109,13 +109,7 @@ process.exit(2);
     return target;
   };
 
-  const installPlugins = (content) => {
-    const target = join(home, ".claude", "plugins", "installed_plugins.json");
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, typeof content === "string" ? content : JSON.stringify(content));
-  };
-
-  return { root, home, project, bin, cli, failCli, configPath, env, write, installPlugins, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, home, project, bin, cli, failCli, configPath, env, write, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 function writeCompleteProject(box) {
@@ -123,7 +117,6 @@ function writeCompleteProject(box) {
   box.write("qa/AGENTS.md", COMPLETE_AGENTS);
   box.write("qa/playwright.config.ts", "export default {};\n");
   box.write("qa/.env.example", "BASE_URL=\n");
-  box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
 }
 
 function byId(report) {
@@ -637,7 +630,6 @@ test("instruction and project files that link outside the project root do not co
     writeFileSync(outsidePolicy, JSON.stringify({ allowed_families: ["openai"], sensitive_terms: [] }));
     symlinkSync(outsidePolicy, join(box.project, "qa-coordinator.project.json"));
     box.write("playwright.config.ts", "export default {};\n");
-    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
 
     const report = await runDoctor({ env: box.env });
     const checks = byId(report);

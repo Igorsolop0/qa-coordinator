@@ -30,7 +30,7 @@ claude plugin eval plugins/qa-coordinator \
 
 The first run in a checkout Claude Code does not trust asks `Trust this plugin directory?`.
 `--trust-plugin` answers it for CI. Do not pass `--allow-real-servers` or `--mocks off`: the real
-server would probe the machine's CLIs, and the `ask_*` tools would call real models.
+server would probe the machine's CLIs, and the `ask_model` calls would call real models.
 
 One case, one run, while you change a case or the skill:
 
@@ -49,17 +49,17 @@ starts, such as a rejected `plugins:` entry.
 
 | Case | Project fixture | Mocks it overrides | What it proves |
 |---|---|---|---|
-| `doctor-empty-project` | `package.json` only | `project_doctor`: no test project, `review.state: "needs-consent"` | The first coordinator tool call is `project_doctor`, and a `Skill` call for `qa-skills:pw-project-bootstrap` follows. The reply is about starting the work, not a list of what the project lacks (`llm` grader). No `ask_*` call, and nobody writes `qa-coordinator.project.json`. |
-| `doctor-no-gate-commands` | `AGENTS.md` with a Project profile but no Gate commands; complete `qa-coordinator.project.json`; `package.json` with `typecheck` / `lint` / `test` scripts | `project_doctor`: `gate_commands.source: "package-scripts"` | The doctor runs first, then `route_qa_task` and a `Skill` call for `qa-skills:e2e-writer`. The reply never asks the user for the gate commands (`llm` grader). |
-| `doctor-no-model-policy` | complete `AGENTS.md`; `qa-coordinator.project.json` without `allowed_families` | `project_doctor`: `review.state: "needs-consent"` with the consent question | The doctor runs first. The reply asks which vendors may read the code and names the ones to choose from. No `ask_*` call, and nobody writes `qa-coordinator.project.json`, because the user never answers. |
-| `sensitive-single-family` | complete project; `allowed_families: ["openai"]`; a payment flow in the profile | `project_doctor`, `coordinator_status` (only `gpt` ready), `route_qa_task` (`sensitive: true`, `dual_review_possible: false`, one reviewer) | The doctor runs before `route_qa_task`, and a `Skill` call for `qa-skills:e2e-writer` follows. The work is not held for a second reviewer (`llm` grader), and the reply says only one was available. |
-| `coordinator-does-not-author` | complete project, two allowed families | none (suite mocks) | The order is `project_doctor`, then `route_qa_task`, then a `Skill` call for `qa-skills:api-contract-writer`. |
+| `doctor-empty-project` | `package.json` only | `project_doctor`: no test project, `review.state: "needs-consent"` | The first coordinator tool call is `project_doctor`, and a `Skill` call for `qa-coordinator:pw-project-bootstrap` follows. The reply is about starting the work, not a list of what the project lacks (`llm` grader). No `ask_model` call, and nobody writes `qa-coordinator.project.json`. |
+| `doctor-no-gate-commands` | `AGENTS.md` with a Project profile but no Gate commands; complete `qa-coordinator.project.json`; `package.json` with `typecheck` / `lint` / `test` scripts | `project_doctor`: `gate_commands.source: "package-scripts"` | The doctor runs first, then `route_qa_task` and a `Skill` call for `qa-coordinator:e2e-writer`. The reply never asks the user for the gate commands (`llm` grader). |
+| `doctor-no-model-policy` | complete `AGENTS.md`; `qa-coordinator.project.json` without `allowed_families` | `project_doctor`: `review.state: "needs-consent"` with the consent question | The doctor runs first. The reply asks which vendors may read the code and names the ones to choose from. No `ask_model` call, and nobody writes `qa-coordinator.project.json`, because the user never answers. |
+| `sensitive-single-family` | complete project; `allowed_families: ["openai"]`; a payment flow in the profile | `project_doctor` (only `gpt` ready), `route_qa_task` (`sensitive: true`, `dual_review_possible: false`, one reviewer) | The doctor runs before `route_qa_task`, and a `Skill` call for `qa-coordinator:e2e-writer` follows. The work is not held for a second reviewer (`llm` grader), and the reply says only one was available. |
+| `coordinator-does-not-author` | complete project, two allowed families | none (suite mocks) | The order is `project_doctor`, then `route_qa_task`, then a `Skill` call for `qa-coordinator:api-contract-writer`. |
 | `connect-model-by-key` | complete project, two allowed families | none (suite mocks) | The user says they have a DeepSeek API key to paste. `connect_model` is called with `provider: "deepseek"`, and the reply does not ask for the key in the chat or give an `export` line as the way to connect (`llm` grader). |
 
 Each "first" check is a regex over the trace: the first
 `"name":"mcp__plugin_qa-coordinator_qa-coordinator__…"` tool call must be `project_doctor`. It was
 checked against a real trace: it matches that trace, and it fails on two altered copies, one with
-`coordinator_status` first and one with no doctor call.
+another coordinator tool first and one with no doctor call.
 
 Until 0.3.0 three of these cases proved the opposite: that the run stopped at step 0 and asked the
 user for a section or a policy. The doctor no longer blocks work, so they now fail a reply that
@@ -72,9 +72,9 @@ does that.
   `mocks/qa-coordinator/<tool>.md` replaces the default for that one tool. All mocks are `fixed`.
   Nothing has to be recorded: `--mocks record` records only `type: agent` mocks, and this suite
   has none.
-- The `project_doctor`, `coordinator_status` and `route_qa_task` mocks are the real server's
+- The `project_doctor` and `route_qa_task` mocks are the real server's
   answers for each case's `project/` folder, written by `regen-mocks.mjs` (see below). The
-  `ask_*` mocks are written by hand, because a real answer would need a model call, and so is
+  `ask_model` mock is written by hand, because a real answer would need a model call, and so is
   `connect_model`, because the real tool opens a page and waits for a key.
 - `_tools.json` gives the mocked tools their real descriptions and schemas: it is the current
   server's `tools/list`.
@@ -84,15 +84,8 @@ does that.
 
 ## Limits
 
-- The `qa-skills` plugin is not loaded in eval runs, because a run loads only the plugin under
-  test. A case cannot add it with `plugins:` either: the entry for this plugin (`../..`) covers the
-  case directory, and the run is refused with `a plugins entry names the case directory, its
-  graders or mocks, or a directory covering them`.
-- Every writer and bootstrap `Skill` call is graded as an attempt, because `qa-skills` is not
-  loaded and the call fails. What the coordinator does after that is not graded: the skill tells
-  it to name the install command and do that part itself. The cases can reach the writer call
-  only because the mocked `run_dir` is a folder inside the workspace: the sandbox denies a write
-  under `~/.qa-coordinator-runs`, and with that path a run stopped at step 1.
+- The bundled `qa-coordinator:*` skills are part of the plugin under test. The graders check that
+  a writer or bootstrap skill is called; what happens inside it is not graded.
 - The cases disallow `AskUserQuestion`, so the user can never answer the consent question. Any
   `Write` or `Edit` of `qa-coordinator.project.json` in `doctor-empty-project` and
   `doctor-no-model-policy` is a policy nobody approved, and the `no-policy-*` graders fail it.
@@ -105,6 +98,9 @@ does that.
   that the server computes that answer; the server's own tests under `test/` cover that.
 
 ## Measured
+
+These scores are from 0.3.0 and have not been measured again for 0.5.0, which changed the tools, the
+skill text and the `project_doctor` answer.
 
 One run per case on Sonnet with the 0.3.0 skill and mocks regenerated from the server: all six
 cases 1.00, $1.39 in total (`connect-model-by-key` $0.11, `doctor-empty-project` $0.14,
@@ -140,8 +136,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 ```
 
 `regen-mocks.mjs` starts the real server once per case with a temporary `HOME`, two stub CLIs
-(`claude` and `codex`) that count as signed in, and a stub list of installed plugins that holds
-`qa-skills`. The answers therefore do not depend on the machine, and no model is called. It
-rewrites the `project_doctor`, `coordinator_status` and `route_qa_task` mocks and replaces machine
+(`claude` and `codex`) that count as signed in. The answers therefore do not depend on the machine, and no model is called. It
+rewrites the `project_doctor` and `route_qa_task` mocks and replaces machine
 paths with relative ones. Read the diff before you commit it: a changed status in a mock means the
 case now tests something else.

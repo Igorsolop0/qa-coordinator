@@ -1,18 +1,18 @@
-# Setup: qa-coordinator v0.4.3
+# Setup: qa-coordinator v0.5.0
 
 ## Prerequisites
 - Node.js 20+ (tested on Node 22 and 24; zero external npm dependencies).
-- Claude Code. The seven QA skills the writer steps use ship inside this plugin.
+- Claude Code. The seven QA skills the writer steps use ship inside this plugin. Its mutation check and gate script need Node 22 or newer; the failure-triage collector needs Bun.
 - At least one independent reviewer backend: either a **signed-in CLI subscription** (recommended, no API keys needed) or an **API key** / local Ollama.
 
 ## 1. Install the plugin in Claude Code
 
 ```bash
-claude plugin marketplace add Igorsolop0/qa-claude-skills
-claude plugin install qa-coordinator@qa-claude-skills
+claude plugin marketplace add Igorsolop0/qa-coordinator
+claude plugin install qa-coordinator@qa-coordinator-local
 ```
 
-(From a local clone instead: `claude plugin marketplace add /path/to/qa-claude-skills`.) `claude plugin list` then shows `qa-coordinator@qa-claude-skills`. If `qa-skills@qa-claude-skills` is installed too, every skill shows twice; uninstall `qa-skills`.
+(From a local clone instead: `claude plugin marketplace add /path/to/qa-coordinator`.) `claude plugin list` then shows `qa-coordinator@qa-coordinator-local`.
 
 The plugin MCP server inherits the parent environment. Do not put API keys in `.mcp.json`. Unset `${VAR}` placeholders are treated as missing.
 
@@ -35,18 +35,13 @@ The plugin MCP server inherits the parent environment. Do not put API keys in `.
   claude auth login
   claude auth status
   ```
-- **OpenCode (`opencode` profile):**
-  ```bash
-  opencode auth login
-  opencode auth list
-  ```
 - **Gemini CLI fallback:**
   ```bash
   gemini auth login
   gemini auth status
   ```
 
-A CLI counts as ready when the binary is on `PATH` and its auth probe does not report it signed out. A probe that gives no answer within 2.5 seconds leaves the CLI ready with `auth_checked: false` and an `auth_note`; a probe that cannot start makes it not ready. `coordinator_status` probes every time, the other tools reuse a result for up to 30 seconds, and `ask_*` skips a CLI that reports it is signed out.
+A CLI counts as ready when the binary is on `PATH` and its auth probe does not report it signed out. A probe that gives no answer within 2.5 seconds leaves the CLI ready with `auth_checked: false` and an `auth_note`; a probe that cannot start makes it not ready. `ask-model.mjs --check` probes every time, the tools reuse a result for up to 30 seconds, and `ask_model` skips a CLI that reports it is signed out.
 
 The `claude` profile runs with `--strict-mcp-config --setting-sources user --disable-slash-commands`, and `agy` with `--disable-slash-commands`, so the project's MCP servers, settings and slash commands do not reach the reviewer. The system prompt goes on stdin with the prompt, never in the argument list.
 
@@ -115,17 +110,18 @@ Nothing here is needed to start: the coordinator finds the test folder and the g
 - **Instruction file:** `AGENTS.md` (or `CLAUDE.md`) in the test folder or the project root, with the sections `Project profile`, `Gate commands`, `Test conventions`, `Skills` and `Boundaries` (all recommended). The `qa-coordinator:pw-project-bootstrap` skill writes it for a new test project.
 - **`qa-coordinator.project.json`** in the project root (a symlink to a file outside it is refused): `allowed_families` (which model families may receive project code; the coordinator writes it from your answer, and `["*"]` means any model you connect), `sensitive_terms` (product words that trigger two reviewers), `test_dir` (the test project's subfolder), and profile enablement and model IDs. That file cannot set `command`, `args`, `authProbe`, `base_url`, or `api_key_env`.
 
-`ask_*` tools write `output_path` only inside `QA_COORDINATOR_RUN_DIR` (default `~/.qa-coordinator-runs`). A `cwd` and image paths must resolve inside the project root or that run directory, and an existing output file or image with more than one hard link is refused. Without a `cwd`, a CLI runs in the project root.
+`ask_model` writes `output_path` only inside `QA_COORDINATOR_RUN_DIR` (default `~/.qa-coordinator-runs`). A `cwd` and image paths must resolve inside the project root or that run directory, and an existing output file or image with more than one hard link is refused. Without a `cwd`, a CLI runs in the project root.
 
-Every `ask_*` call leaves one JSON record in the `calls` folder of that run directory: profile, model, timeout, duration, the full prompt, and the answer or the error. The files are readable only by you and are never deleted by the plugin; remove the folder when you no longer need them.
+Every `ask_model` call leaves one JSON record in the `calls` folder of that run directory: profile, model, timeout, duration, the full prompt, and the answer or the error. The files are readable only by you and are never deleted by the plugin; remove the folder when you no longer need them.
 
-A call waits up to `limits.timeout_seconds` (default 300). A `timeout_ms` under 120000 is raised to 120000, or to your configured default when that is shorter.
+`prompt_path`, `files` and images are read by the server from the project root or the run directory only. A call waits up to `limits.timeout_seconds` (default 300). A `timeout_ms` under 120000 is raised to 120000, or to your configured default when that is shorter.
 
 ## 6. Verify readiness & run tests
 
 ```bash
 node plugins/qa-coordinator/skills/qa-coordinator/scripts/ask-model.mjs --check
 node --test plugins/qa-coordinator/test/*.test.mjs
+(cd plugins/qa-coordinator/skills/pw-failure-triage/scripts && bun test)
 ```
 
-In Claude Code, call `project_doctor` to see what the coordinator found in the project, and `coordinator_status` to verify which CLI subscriptions and API providers are ready.
+In Claude Code, call `project_doctor` to see what the coordinator found in the project; with `verbose: true` it lists every CLI subscription and API provider and the step that connects it.
