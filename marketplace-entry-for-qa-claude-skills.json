@@ -5,7 +5,7 @@
     "name": "qa-coordinator",
     "source": "./plugins/qa-coordinator",
     "description": "Multi-model QA coordinator skill + hybrid CLI-subscription & OpenAI-compatible MCP server.",
-    "version": "0.2.0",
+    "version": "0.4.3",
     "category": "qa",
     "tags": [
       "playwright",

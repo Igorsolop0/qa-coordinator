@@ -1,24 +1,29 @@
 #!/usr/bin/env node
-// qa-coordinator MCP server v0.2.0 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
-// Tools: coordinator_status, route_qa_task, ask_model, ask_gpt, ask_gemini.
+// qa-coordinator MCP server v0.4.3 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
+// Tools: project_doctor, coordinator_status, connect_model, route_qa_task, ask_model, ask_gpt, ask_gemini.
 // All ask_* calls are report-only: reviewers return findings and never edit project files.
 
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  PROJECT_OVERRIDE_NAME,
   askProfile,
   confineWorkingDirectory,
+  consentMissing,
   loadConfig,
+  projectDirectory,
   resolveRunOutputPath,
   runDirectory,
   status,
   writeRunOutput,
 } from "./providers.mjs";
 import { runDoctor } from "./doctor.mjs";
+import { connectModel } from "./connect.mjs";
 
-const VERSION = "0.2.0";
+const VERSION = "0.4.3";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
@@ -28,7 +33,7 @@ const LANES = {
     author_candidates: ["claude", "gpt", "opencode"],
     review_candidates: ["gpt", "deepseek", "glm", "gemini", "openrouter", "xai", "ollama", "claude", "opencode"],
     bias_candidates: ["gemini", "deepseek", "glm", "gpt", "xai", "openrouter", "claude", "opencode", "ollama"],
-    summary: "Generate Playwright API or E2E tests via qa-skills, then independently review.",
+    summary: "Generate Playwright API or E2E tests with the bundled writer skills, then independently review.",
   },
   "api-contract-review": {
     skill: "api-contract-reviewer",
@@ -143,7 +148,7 @@ function unknownFamilyReason(name, profile) {
 const tools = [
   {
     name: "project_doctor",
-    description: "Run this first, before route_qa_task or any ask_* call. Read-only check of the project's QA setup: instruction file sections, qa-coordinator.project.json policy, Playwright config, the qa-skills plugin and ready model families; run_dir is the folder output_path must be inside. If ok is false, dispatch nothing: show each missing_required check with its fix and offer to fix them with the user.",
+    description: "Run this first, before route_qa_task or any ask_* call. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_* call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). connections lists every model profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
     inputSchema: {
       type: "object",
       properties: {
@@ -153,11 +158,28 @@ const tools = [
   },
   {
     name: "coordinator_status",
-    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, API key env presence, the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
+    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, whether an API key is present and where it comes from (key_source: env or store), the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
     inputSchema: {
       type: "object",
       properties: {
         run_id: { type: "string", description: "Optional run id whose call budget should be reported." },
+      },
+    },
+  },
+  {
+    name: "connect_model",
+    description: "Connect a model by API key. Call it as soon as the user says they have an API key or want to add a model (OpenAI, Anthropic, Gemini, DeepSeek, Z.AI GLM, xAI, OpenRouter or any OpenAI-compatible provider). It opens a page on this computer where the user pastes the key; the key goes to a file only they can read and never passes through the chat, so never ask for a key in the chat and never accept one typed there. The provider is asked whether it accepts the key, and a rejected key is not saved. The key works from the next call on, with no restart. Returns when the user saves or cancels, or with the page address when no browser could be opened. For a provider that is not built in, pass name, base_url and model from the provider's API docs; the user confirms them on the page. forget: true removes a stored key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string", description: "Built-in provider or profile name: openai (gpt), anthropic (claude), gemini, deepseek, glm, xai, openrouter. Omit to let the user pick on the page. Another name starts a new OpenAI-compatible provider of that name." },
+        name: { type: "string", description: "New provider only: short lower-case profile name, such as mistral." },
+        base_url: { type: "string", description: "New provider only: the API base URL from the provider's docs, https only." },
+        model: { type: "string", description: "New provider only: the model id to call." },
+        family: { type: "string", description: "New provider only, optional: the vendor of the model, when the model id does not show it." },
+        gateway: { type: "boolean", description: "New provider only: true when the service hosts models of other vendors, so that the project must allow the service as well as the model's vendor." },
+        forget: { type: "boolean", description: "Remove the stored key of provider instead of adding one." },
+        wait_seconds: { type: "number", description: "How long the page waits for the user (default 300, at most 900)." },
       },
     },
   },
@@ -193,7 +215,7 @@ const tools = [
   },
   {
     name: "ask_model",
-    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back.",
+    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -201,11 +223,11 @@ const tools = [
         prompt: { type: "string", description: "Prompt text to send." },
         system: { type: "string", description: "Optional system prompt." },
         model: { type: "string", description: "Optional model ID override. A gateway backend runs it and takes its family; a fixed-family backend ignores a model of another family." },
-        timeout_ms: { type: "number", description: "Optional timeout in milliseconds." },
+        timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
         cwd: { type: "string", description: "Optional working directory for CLI transports; defaults to the project root." },
         images: { type: "array", items: { type: "string" }, description: "Optional png/jpg/webp paths inside the project or run directory." },
         output_path: { type: "string", description: "Optional file path inside QA_COORDINATOR_RUN_DIR (default ~/.qa-coordinator-runs)." },
-        run_id: { type: "string", description: "Optional run id for call-budget scoping." },
+        run_id: { type: "string", description: "Optional run id: scopes the call budget and marks the call record." },
       },
       required: ["profile", "prompt"],
     },
@@ -219,7 +241,7 @@ const tools = [
         prompt: { type: "string" },
         system: { type: "string" },
         model: { type: "string" },
-        timeout_ms: { type: "number" },
+        timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
         cwd: { type: "string" },
         images: { type: "array", items: { type: "string" } },
         output_path: { type: "string" },
@@ -237,7 +259,7 @@ const tools = [
         prompt: { type: "string" },
         system: { type: "string" },
         model: { type: "string" },
-        timeout_ms: { type: "number" },
+        timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
         cwd: { type: "string" },
         images: { type: "array", items: { type: "string" } },
         output_path: { type: "string" },
@@ -247,6 +269,30 @@ const tools = [
     },
   },
 ];
+
+const DEFAULT_TIMEOUT_MS = 300_000;
+const MIN_TIMEOUT_MS = 120_000;
+
+// A caller's short timeout_ms cuts off a review that is still being written, so it is raised to the
+// floor. A shorter default set by the user in models.json is their choice and lowers the floor.
+export function askTimeoutMs(requested, limits) {
+  const configured = Number(limits?.timeout_seconds) * 1000;
+  const fallback = configured > 0 ? configured : DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(requested) || requested <= 0) return fallback;
+  return Math.max(requested, Math.min(MIN_TIMEOUT_MS, fallback));
+}
+
+// One file per call, so parallel calls never share one. The record holds the whole prompt and
+// answer, so only the user can read it. A record that cannot be written never costs the answer.
+function saveCallRecord(record) {
+  const stamp = record.started_at.replace(/[:.]/g, "-");
+  const target = join(runDirectory(process.env), "calls", `${stamp}-${randomUUID().slice(0, 8)}.json`);
+  try {
+    return { log_path: writeRunOutput(target, JSON.stringify(record, null, 2), process.env, { mode: 0o600 }) };
+  } catch (err) {
+    return { log_path: null, log_error: err?.message ?? String(err) };
+  }
+}
 
 function saveOutput(outputPath, text) {
   return writeRunOutput(outputPath, text, process.env);
@@ -262,6 +308,9 @@ async function handleAsk(profile, args) {
   const outputPath = args.output_path != null && args.output_path !== ""
     ? resolveRunOutputPath(args.output_path, process.env)
     : null;
+  // Checked here as well as in askProfile, so that a refused call uses no budget.
+  const { config } = loadConfig();
+  if (!config.policy.allowed_families) throw new Error(consentMissing(process.env));
   const runId = runKey(args);
   const { perRun, perProcess } = callLimits();
   if (processCalls >= perProcess) {
@@ -272,20 +321,46 @@ async function handleAsk(profile, args) {
   }
   processCalls += 1;
   callsByRun.set(runId, callsUsed(runId) + 1);
+  const timeoutMs = askTimeoutMs(args.timeout_ms, config.limits);
+  const startedAt = Date.now();
+  const record = (outcome) => saveCallRecord({
+    started_at: new Date(startedAt).toISOString(),
+    duration_ms: Date.now() - startedAt,
+    run_id: runId,
+    profile,
+    requested_model: args.model ?? null,
+    timeout_ms: timeoutMs,
+    output_path: outputPath,
+    ...outcome,
+    system: args.system ?? null,
+    prompt: args.prompt,
+  });
   let r;
   try {
     r = await askProfile(profile, args.prompt, {
       system: args.system,
       model: args.model,
-      timeoutMs: args.timeout_ms,
+      timeoutMs,
       cwd,
       images: args.images || [],
     });
   } catch (err) {
     processCalls -= 1;
     callsByRun.set(runId, callsUsed(runId) - 1);
+    const { log_path: logPath } = record({ ok: false, error: err?.message ?? String(err) });
+    if (logPath && err instanceof Error) err.message += ` (call record: ${logPath})`;
     throw err;
   }
+  const logged = record({
+    ok: true,
+    backend: r.backend,
+    transport: r.transport,
+    family: r.family,
+    model: r.model,
+    usage: r.usage,
+    fallback_errors: r.fallback_errors,
+    text: r.text,
+  });
   let savedTo = null;
   if (outputPath) {
     savedTo = saveOutput(outputPath, r.text);
@@ -297,7 +372,9 @@ async function handleAsk(profile, args) {
     family: r.family,
     model: r.model,
     usage: r.usage,
+    timeout_ms: timeoutMs,
     saved_to: savedTo,
+    ...logged,
     fallback_errors: r.fallback_errors,
     text: r.text,
   };
@@ -306,6 +383,10 @@ async function handleAsk(profile, args) {
 export async function callTool(name, args = {}) {
   if (name === "project_doctor") {
     return runDoctor({ testDir: args.test_dir });
+  }
+
+  if (name === "connect_model") {
+    return connectModel(args);
   }
 
   if (name === "coordinator_status") {
