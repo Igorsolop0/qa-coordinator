@@ -1393,7 +1393,7 @@ test("a QA_COORDINATOR_CONFIG that names a missing file fails every tool with th
       assert.equal(res.result.isError, true, name);
       assert.ok(res.result.content[0].text.includes(missing), `${name}: ${res.result.content[0].text}`);
     }
-    const doctor = JSON.parse((await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} })).result.content[0].text);
+    const doctor = JSON.parse((await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } })).result.content[0].text);
     assert.equal(doctor.ok, false);
     const policy = doctor.checks.find((c) => c.id === "model-policy");
     assert.equal(policy.status, "missing");

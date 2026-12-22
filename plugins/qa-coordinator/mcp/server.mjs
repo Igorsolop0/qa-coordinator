@@ -21,7 +21,7 @@ import {
   status,
   writeRunOutput,
 } from "./providers.mjs";
-import { runDoctor } from "./doctor.mjs";
+import { compactDoctor, runDoctor } from "./doctor.mjs";
 import { assemblePrompt, unverifiedCitations } from "./attachments.mjs";
 import { connectModel } from "./connect.mjs";
 
@@ -141,11 +141,12 @@ function unknownFamilyReason(name, profile) {
 const tools = [
   {
     name: "project_doctor",
-    description: "Run this first, before route_qa_task or ask_model. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_model call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). connections lists every model profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
+    description: "Run this first, before route_qa_task or ask_model. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_model call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). ready_profiles names the models that can be called now. checks lists only what is not ok. verbose: true returns every check with its fix, and connections with each profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
     inputSchema: {
       type: "object",
       properties: {
         test_dir: { type: "string", description: "Test project folder relative to the project root; overrides test_dir from qa-coordinator.project.json." },
+        verbose: { type: "boolean", description: "Return the full report: every check and every connection." },
       },
     },
   },
@@ -345,7 +346,8 @@ async function handleAsk(profile, args) {
 
 export async function callTool(name, args = {}) {
   if (name === "project_doctor") {
-    return runDoctor({ testDir: args.test_dir });
+    const full = await runDoctor({ testDir: args.test_dir });
+    return args.verbose === true ? full : compactDoctor(full);
   }
 
   if (name === "connect_model") {
@@ -511,7 +513,7 @@ export async function handleLine(line, send) {
       } catch (e) {
         return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `error: ${e?.message ?? String(e)}` }], isError: true } });
       }
-      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] } });
+      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, params?.name === "project_doctor" && !params.arguments?.verbose ? 0 : 2) }] } });
     }
     send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
   } catch (e) {

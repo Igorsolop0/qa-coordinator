@@ -781,3 +781,34 @@ export async function runDoctor(options = {}) {
     checks: ordered,
   };
 }
+
+const DETAIL_LIMIT = 90;
+
+// The default project_doctor answer: what a run uses, the checks that are not ok, and one line per
+// ready profile. The full answer (every check with its fix, every connection) is `verbose: true`.
+export function compactDoctor(full) {
+  const short = (text) => String(text).split(`${full.project_dir}${sep}`).join("").split(full.project_dir).join(".");
+  const clip = (text) => (text.length > DETAIL_LIMIT ? `${text.slice(0, DETAIL_LIMIT - 1)}…` : text);
+  const filled = (object) => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== null && value !== undefined && value.length !== 0));
+  const gate = filled(full.gate_commands);
+  for (const key of ["file", "cwd"]) if (gate[key]) gate[key] = short(gate[key]);
+  return filled({
+    ok: full.ok,
+    project_dir: full.project_dir,
+    test_dir: short(full.test_dir),
+    test_dir_exists: full.test_dir_exists ? null : false,
+    test_dir_source: full.test_dir_source,
+    test_dir_candidates: full.test_dir_source === "detected" ? [] : full.test_dir_candidates.map((candidate) => candidate.path),
+    frameworks: full.frameworks,
+    instruction_files: full.instruction_files.map(short),
+    run_dir: full.run_dir,
+    gate_commands: Object.keys(gate).length ? gate : null,
+    review: filled(full.review),
+    ready_profiles: full.connections.filter((row) => row.connected && !row.reason).map((row) => `${row.profile} (${row.family || "unknown family"})`),
+    // A required check stops real work, so it keeps its whole text and its fix.
+    checks: full.checks.filter((c) => c.status !== "ok").map((c) => (c.severity === "required"
+      ? `${c.id} (required): ${c.detail}; fix: ${c.fix}`
+      : `${c.id}: ${clip(short(c.detail))}`)),
+    more: "verbose: true lists every check with its fix, and each connection with its setup step",
+  });
+}

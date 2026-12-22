@@ -606,14 +606,14 @@ test("project_doctor runs through the stdio server", async () => {
     assert.match(tool.description, /before/i);
     assert.equal(tool.inputSchema.properties.test_dir.type, "string");
 
-    const empty = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
+    const empty = await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } });
     assert.equal(empty.result.isError, undefined);
     const emptyReport = JSON.parse(empty.result.content[0].text);
     assert.equal(emptyReport.ok, true);
     assert.ok(emptyReport.missing_recommended.includes("instructions"));
 
     writeCompleteProject(box);
-    const full = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
+    const full = await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } });
     const fullReport = JSON.parse(full.result.content[0].text);
     assert.equal(fullReport.ok, true, full.result.content[0].text);
     assert.equal(fullReport.test_dir, join(box.project, "qa"));
@@ -1029,5 +1029,25 @@ test("with no framework config the doctor falls back to manifests, then to folde
     selenium.cleanup();
     named.cleanup();
     bare.cleanup();
+  }
+});
+
+test("project_doctor answers briefly by default: non-ok checks, one line per ready profile", async () => {
+  const seed = sandbox();
+  const box = sandbox({ gpt: cliProfile("gpt", "openai", seed.cli), gemini: cliProfile("gemini", "google", seed.cli) });
+  try {
+    await withProcessEnv(box.env, async () => {
+      const brief = await callTool("project_doctor", {});
+      const full = await callTool("project_doctor", { verbose: true });
+      assert.deepEqual(brief.ready_profiles, ["gpt (openai)", "gemini (google)"]);
+      assert.equal(brief.connections, undefined);
+      assert.deepEqual(brief.checks.map((line) => line.split(/[ :]/)[0]), full.checks.filter((c) => c.status !== "ok").map((c) => c.id));
+      assert.deepEqual(brief.review, Object.fromEntries(Object.entries(full.review).filter(([, value]) => value !== null)), "the consent question is kept whole");
+      assert.equal(brief.run_dir, full.run_dir);
+      assert.ok(JSON.stringify(brief).length < 2500 && JSON.stringify(brief).length < JSON.stringify(full).length / 2);
+    });
+  } finally {
+    box.cleanup();
+    seed.cleanup();
   }
 });
