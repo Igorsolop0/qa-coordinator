@@ -907,7 +907,7 @@ function scrubbedEnv(env, backend) {
   return out;
 }
 
-function redactSecrets(text, env = process.env) {
+export function redactSecrets(text, env = process.env) {
   let out = String(text || "");
   const secrets = [];
   for (const [key, value] of Object.entries(env || {})) {

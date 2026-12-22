@@ -1,0 +1,180 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const MUTATE = fileURLToPath(new URL("../skills/pw-test-review/scripts/mutate.mjs", import.meta.url));
+const GATE = fileURLToPath(new URL("../skills/qa-coordinator/scripts/gate.mjs", import.meta.url));
+const SPEC = 'expect(status).toBe("ok");\n';
+
+// Stands in for `npx playwright test`: the "test" passes while the spec still expects "ok".
+const FAKE = `import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync("calls.log", args.join(" ") + "\\n");
+if (args.includes("--list")) { console.log("  [web] > a.spec.ts:1:1 > guards the status"); process.exit(0); }
+const passed = readFileSync("a.spec.ts", "utf8").includes('"ok"') || existsSync("survive");
+if (existsSync("hang")) { writeFileSync("hanging", ""); setInterval(() => {}, 1000); }
+else {
+  const report = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE;
+  const result = passed ? { status: "passed" } : { status: "failed", errors: [{ message: "expected ok" }] };
+  if (report) writeFileSync(report, JSON.stringify({ suites: [{ specs: [{ title: "guards the status", tests: [{ projectName: "web", results: [result] }] }] }] }));
+  console.log(passed ? "  3 passed (1s)" : "  3 failed");
+  process.exit(passed ? 0 : 1);
+}
+`;
+
+function box() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-mutate-")));
+  writeFileSync(join(dir, "a.spec.ts"), SPEC);
+  writeFileSync(join(dir, "fake.mjs"), FAKE);
+  const env = { PATH: process.env.PATH, HOME: dir, QA_COORDINATOR_RUN_DIR: join(dir, "runs") };
+  const cmd = `${process.execPath} fake.mjs`;
+  const mutationArgs = (over = {}) => {
+    const all = { file: "a.spec.ts", line: "1", old: '"ok"', new: '"no"', spec: "a.spec.ts", project: "web", grep: "guards the status", out: "one", cmd, ...over };
+    return Object.entries(all).map(([key, value]) => `--${key}=${value}`);
+  };
+  return {
+    dir,
+    env,
+    cmd,
+    mutationArgs,
+    run: (over) => spawnSync(process.execPath, [MUTATE, ...mutationArgs(over)], { cwd: dir, env, encoding: "utf8" }),
+    gate: (args) => spawnSync(process.execPath, [GATE, ...args], { cwd: dir, env, encoding: "utf8" }),
+    spec: () => readFileSync(join(dir, "a.spec.ts"), "utf8"),
+    locks: () => (existsSync(join(dir, "test-results/mutate-locks")) ? readdirSync(join(dir, "test-results/mutate-locks")) : []),
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+test("mutate.mjs runs the mutated test and restores the file and the lock", () => {
+  const b = box();
+  try {
+    const out = b.run();
+    assert.equal(out.status, 0, out.stdout + out.stderr);
+    assert.match(out.stdout, /RESULT: FAILED \(failed\)[\s\S]*expected ok[\s\S]*\nRESTORED/);
+    assert.equal(b.spec(), SPEC);
+    assert.deepEqual(b.locks(), []);
+    assert.equal(readFileSync(join(b.dir, "test-results/mut-one/original.a.spec.ts"), "utf8"), SPEC);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("mutate.mjs refuses a protected path, a reused --out and a leftover mutation", () => {
+  const b = box();
+  try {
+    mkdirSync(join(b.dir, "fixtures"));
+    writeFileSync(join(b.dir, "fixtures/auth.ts"), SPEC);
+    const protectedFile = b.run({ file: "fixtures/auth.ts", protect: "fixtures" });
+    assert.equal(protectedFile.status, 64);
+    assert.match(protectedFile.stderr, /is protected by --protect/);
+
+    assert.equal(b.run().status, 0);
+    const reused = b.run();
+    assert.equal(reused.status, 2);
+    assert.match(reused.stdout, /REFUSED: .*mut-one already exists/);
+
+    mkdirSync(join(b.dir, "test-results/mut-dead"));
+    writeFileSync(join(b.dir, "test-results/mut-dead/target"), "a.spec.ts");
+    writeFileSync(join(b.dir, "test-results/mut-dead/mutated.a.spec.ts"), SPEC);
+    const leftover = b.run({ out: "two" });
+    assert.equal(leftover.status, 2);
+    assert.match(leftover.stdout, /still holds the mutation of mut-dead/);
+    assert.equal(b.spec(), SPEC);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("mutate.mjs reports a no-op and leaves the file alone", () => {
+  const b = box();
+  try {
+    const out = b.run({ old: "absent" });
+    assert.equal(out.status, 2);
+    assert.match(out.stdout, /NOOP: line 1 does not contain --old exactly once/);
+    assert.equal(b.spec(), SPEC);
+    assert.deepEqual(b.locks(), []);
+
+    const unstartable = b.run({ out: "two", cmd: "no-such-command" });
+    assert.equal(unstartable.status, 2);
+    assert.match(unstartable.stdout, /could not run --cmd/);
+    assert.equal(b.spec(), SPEC);
+  } finally {
+    b.cleanup();
+  }
+});
+
+async function waitFor(path) {
+  for (let i = 0; !existsSync(path); i += 1) {
+    assert.ok(i < 1000, `timed out waiting for ${path}`);
+    await new Promise((done) => setTimeout(done, 10));
+  }
+}
+
+test("mutate.mjs holds one lock per file, and a signal restores the file", async () => {
+  const b = box();
+  try {
+    writeFileSync(join(b.dir, "hang"), "");
+    const first = spawn(process.execPath, [MUTATE, ...b.mutationArgs()], { cwd: b.dir, env: b.env, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    first.stdout.on("data", (chunk) => { output += chunk; });
+    const closed = new Promise((done) => first.on("close", done));
+    await waitFor(join(b.dir, "hanging"));
+    assert.notEqual(b.spec(), SPEC);
+
+    const second = b.run({ out: "two" });
+    assert.equal(second.status, 2);
+    assert.match(second.stdout, /REFUSED: another run holds/);
+
+    first.kill("SIGTERM");
+    assert.equal(await closed, 143);
+    assert.match(output, /RESTORED \(after SIGTERM\)/);
+    assert.equal(b.spec(), SPEC);
+    assert.deepEqual(b.locks(), []);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("gate.mjs prints the evidence of a repeated run and of each mutation", () => {
+  const b = box();
+  try {
+    const mutation = { file: "a.spec.ts", line: 1, old: '"ok"', new: '"no"', spec: "a.spec.ts", project: "web", grep: "guards the status" };
+    writeFileSync(join(b.dir, "mutations.json"), JSON.stringify([mutation]));
+    const args = [`--test=${b.cmd} a.spec.ts`, "--mutations=mutations.json", `--cmd=${b.cmd}`, "--env=REPORTER_TOKEN=very-secret-value", "--save=evidence.md"];
+    const out = b.gate(args);
+    assert.equal(out.status, 0, out.stdout + out.stderr);
+    assert.match(out.stdout, /## Gate evidence/);
+    assert.match(out.stdout, /exit 0 in [\d.]+ s: 3 passed -> green 3 times/);
+    assert.match(out.stdout, /Mutation 1: a\.spec\.ts:1 \(test guards the status\) -> failed/);
+    assert.match(out.stdout, /Gate: PASS/);
+    assert.ok(!out.stdout.includes("very-secret-value"));
+    assert.match(readFileSync(join(b.dir, "runs/evidence.md"), "utf8"), /Gate: PASS/);
+    assert.match(readFileSync(join(b.dir, "calls.log"), "utf8"), /--retries=0 --repeat-each=3/);
+    assert.equal(b.spec(), SPEC);
+
+    writeFileSync(join(b.dir, "survive"), "");
+    const survivor = b.gate(args);
+    assert.equal(survivor.status, 1, survivor.stdout);
+    assert.match(survivor.stdout, /-> survived[\s\S]*Gate: FAIL/);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("gate.mjs runs no mutation when the repeated run is red", () => {
+  const b = box();
+  try {
+    writeFileSync(join(b.dir, "a.spec.ts"), "broken\n");
+    writeFileSync(join(b.dir, "mutations.json"), JSON.stringify([{ file: "a.spec.ts", line: 1, old: "broken", new: "x", spec: "a.spec.ts", project: "web", grep: "g" }]));
+    const out = b.gate([`--test=${b.cmd} a.spec.ts`, "--mutations=mutations.json", `--cmd=${b.cmd}`]);
+    assert.equal(out.status, 1);
+    assert.match(out.stdout, /NOT green[\s\S]*3 failed[\s\S]*Gate: FAIL[\s\S]*1 not run/);
+    assert.doesNotMatch(out.stdout, /Mutation 1:/);
+  } finally {
+    b.cleanup();
+  }
+});

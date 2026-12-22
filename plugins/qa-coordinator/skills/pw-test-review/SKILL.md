@@ -60,7 +60,7 @@ A test that cannot fail proves nothing. Break the test on purpose and confirm it
 - Dev or test environments only, never prod. Never mutate product code, env files, config, or fixtures that create data or set auth (storage state, account fixtures, data builders).
 - Mutate the assertion that carries the intent wherever it lives. When it sits in a Page Object or helper, mutate that one line and run only the one spec under review. Name the helper in the report: the same edit would also break every other spec that imports it.
 - One mutation at a time. Usually one per independent assertion or step, **at most 4 per test**, riskiest first. Stop at 4 even when more candidates exist, and name the ones you left out.
-- Never `git checkout`, `restore`, `stash`, or `reset` to revert: the tree often holds uncommitted work, sometimes another agent's. Use `scripts/mutate.ts` (below). It restores the original bytes and prints `RESTORED`. On `RESTORE-FAILED`, stop.
+- Never `git checkout`, `restore`, `stash`, or `reset` to revert: the tree often holds uncommitted work, sometimes another agent's. Use `scripts/mutate.mjs` (below). It restores the original bytes and prints `RESTORED`. On `RESTORE-FAILED`, stop.
 - Preconditions: the project exists (`<run command> <spec> --list --project=<project>`) and the baseline run is green. If the baseline is red, run it once more. If it is red twice, record the first failing line and skip that test.
 - Live side effects: runs against a live environment may register real accounts or leave real data. Budget per test: 1 baseline plus the mutations, `--retries=0`, no whole-file runs, no re-runs for curiosity.
 
@@ -75,10 +75,10 @@ Prefer changing the input or the observable behaviour over rewriting the expecte
 
 **Run**
 
-From the folder that holds `playwright.config.ts`, one mutation per call (needs Bun):
+From the folder that holds `playwright.config.ts`, one mutation per call (needs Node 22 or newer):
 
 ```bash
-bun <skill-dir>/scripts/mutate.ts --file <file to mutate> --line <n> \
+node <skill-dir>/scripts/mutate.mjs --file <file to mutate> --line <n> \
   --old '<exact text>' --new '<replacement>' --spec <spec> --project <project> \
   --grep '<test tag or unique title>' --out <run id> \
   --cmd 'npx playwright test' --env <REPORTER_TOKEN>= --protect <fixtures dir> --protect <config dir>
@@ -121,6 +121,6 @@ This is a **behavioral** review. Don't nitpick formatting, variable naming, semi
 
 - `references/anti-patterns.md`: full catalog of patterns to flag, grouped Critical → Low, with mechanism and fix for each.
 - `references/output-template.md`: exact output structure.
-- `scripts/mutate.ts`: the single-line mutation runner for § Mutation check.
+- `scripts/mutate.mjs`: the single-line mutation runner for § Mutation check.
 
 Open both at the start of every review.

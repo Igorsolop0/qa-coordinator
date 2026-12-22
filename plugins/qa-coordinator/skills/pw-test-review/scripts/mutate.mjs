@@ -1,9 +1,8 @@
-#!/usr/bin/env bun
-/// <reference types="bun-types" />
+#!/usr/bin/env node
 /**
  * Single-line mutation runner for the pw-test-review mutation check.
  *
- * bun <skill-dir>/scripts/mutate.ts \
+ * node <skill-dir>/scripts/mutate.mjs \
  *   --file <path to mutate> --line <n> --old '<text>' --new '<text>' \
  *   --spec <spec to run> --project <project> --grep '<tag or unique title>' --out <run id> \
  *   [--cmd 'npx playwright test'] [--env NAME=VALUE]... [--protect <path prefix>]...
@@ -24,8 +23,9 @@
  * Prints one `RESULT:` line — PASSED (candidate survivor), FAILED (read the error: clean or weak
  * kill), SKIPPED, or INVALID (the run cannot prove that the target test ran) — then RESTORED or RESTORE-FAILED.
  * Exit codes: 0 result printed, 2 NOOP or refused (selection, reused --out, leftover mutation),
- * 3 restore failed, 64 usage.
+ * 3 restore failed, 64 usage. Needs Node 22 or newer, no other dependency.
  */
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, normalize, relative, resolve } from "node:path";
@@ -47,29 +47,29 @@ const { values: a } = parseArgs({
   },
 });
 
-function usage(message: string): never {
+function usage(message) {
   console.error(message);
   process.exit(64);
 }
 
-for (const key of ["file", "line", "old", "new", "spec", "project", "grep", "out"] as const) {
+for (const key of ["file", "line", "old", "new", "spec", "project", "grep", "out"]) {
   if (a[key] === undefined) usage(`missing --${key}`);
 }
-const filePath = a.file as string;
-const specPath = a.spec as string;
-const project = a.project as string;
-const grepText = a.grep as string;
-const command = (a.cmd as string).split(/\s+/).filter(Boolean);
-const protectedPrefixes = (a.protect as string[]).map((prefix) => normalize(prefix).replace(/\/$/, ""));
-const runId = a.out as string;
-const oldText = a.old as string;
-const newText = a.new as string;
+const filePath = a.file;
+const specPath = a.spec;
+const project = a.project;
+const grepText = a.grep;
+const command = a.cmd.split(/\s+/).filter(Boolean);
+const protectedPrefixes = a.protect.map((prefix) => normalize(prefix).replace(/\/$/, ""));
+const runId = a.out;
+const oldText = a.old;
+const newText = a.new;
 const lineNumber = Number(a.line);
 
 const PROTECTED_PARTS = new Set([".claude", "node_modules", ".git"]);
 
 /** A path in the test folder that the mutation check may touch: test code, not fixtures, config or secrets. */
-function checkMutablePath(path: string): string | null {
+function checkMutablePath(path) {
   const normal = normalize(path);
   if (isAbsolute(path) || normal.startsWith("..") || normal.split("/").includes("..")) {
     return "must be relative to the test folder";
@@ -91,16 +91,16 @@ if (!/^[a-z0-9][a-z0-9-]{0,40}$/i.test(runId)) usage("--out must be a short id o
 if (grepText.trim() === "") usage("--grep must not be empty");
 if (command.length === 0) usage("--cmd must not be empty");
 if (!/^[\w.:-]+$/.test(project)) usage(`--project is not a project name: ${project}`);
-const extraEnv: Record<string, string> = {};
-for (const pair of a.env as string[]) {
+const extraEnv = {};
+for (const pair of a.env) {
   const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(pair);
   if (!match) usage(`--env must be NAME=VALUE: ${pair}`);
-  extraEnv[match[1] as string] = match[2] as string;
+  extraEnv[match[1]] = match[2];
 }
 if (!Number.isInteger(lineNumber) || lineNumber < 1) usage("--line must be a positive integer");
 if (oldText === "") usage("--old must not be empty");
 if (!existsSync(filePath)) usage(`--file not found: ${filePath}`);
-// Bun.file and Bun.write follow symlinks, so the guards must hold for the real path, not only the argument.
+// Reads and writes follow symlinks, so the guards must hold for the real path, not only the argument.
 const targetPath = relative(process.cwd(), realpathSync(filePath));
 const realProblem = checkMutablePath(targetPath);
 if (realProblem) usage(`--file resolves to ${targetPath}, which ${realProblem}`);
@@ -121,7 +121,7 @@ mkdirSync(lockDir, { recursive: true });
 try {
   writeFileSync(lockFile, `${targetPath}\n${runDir}\npid ${process.pid}\n`, { flag: "wx" });
 } catch (error) {
-  if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  if (error.code !== "EEXIST") throw error;
   console.log(`REFUSED: another run holds ${lockFile} for ${targetPath}:\n${readFileSync(lockFile, "utf8").trim()}`);
   console.log("If that run is gone (hard kill), restore the file as SKILL.md says, then delete the lock.");
   process.exit(2);
@@ -133,13 +133,13 @@ process.on("exit", () => {
 
 // A run left mutated by a hard kill: same target path, and the file still holds that run's mutation.
 // Reading it now as the "original" would make the restore write the mutation back and call it done.
-const current = await Bun.file(filePath).bytes();
+const current = readFileSync(filePath);
 const leftovers = existsSync("test-results") ? readdirSync("test-results").filter((dir) => dir.startsWith("mut-")) : [];
 for (const dir of leftovers) {
   const meta = join("test-results", dir, "target");
   const copy = join("test-results", dir, `mutated.${basename(filePath)}`);
   if (!existsSync(meta) || !existsSync(copy) || readFileSync(meta, "utf8") !== targetPath) continue;
-  if (Buffer.from(current).equals(readFileSync(copy))) {
+  if (current.equals(readFileSync(copy))) {
     console.log(`REFUSED: ${filePath} still holds the mutation of ${dir}; restore it from that run's original first`);
     process.exit(2);
   }
@@ -150,34 +150,32 @@ mkdirSync("test-results", { recursive: true });
 try {
   mkdirSync(runDir);
 } catch (error) {
-  if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  if (error.code !== "EEXIST") throw error;
   console.log(`REFUSED: ${runDir} already exists; pick a new --out (it holds that run's backup)`);
   process.exit(2);
 }
-await Bun.write(targetFile, targetPath);
+writeFileSync(targetFile, targetPath);
 
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const env = { ...process.env, ...extraEnv };
 // Playwright reads -g as a regex; escape it so --grep matches its text literally.
 const grep = grepText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Refuse unless --grep selects exactly one test of this project (setup projects are listed separately).
-const listed = Bun.spawnSync([...command, specPath, "-g", grep, `--project=${project}`, "--list"], {
+const listed = spawnSync(command[0], [...command.slice(1), specPath, "-g", grep, `--project=${project}`, "--list"], {
   env,
-  stdout: "pipe",
-  stderr: "pipe",
+  encoding: "utf8",
+  maxBuffer: MAX_OUTPUT_BYTES,
 });
-const listedTests = listed.stdout
-  .toString()
-  .split("\n")
-  .filter((row) => row.includes(`[${project}] `));
-if (listed.exitCode !== 0 || listedTests.length !== 1) {
+const listedTests = (listed.stdout ?? "").split("\n").filter((row) => row.includes(`[${project}] `));
+if (listed.status !== 0 || listedTests.length !== 1) {
   console.log(`NOOP: --grep selects ${listedTests.length} tests in ${project}, expected exactly 1`);
-  console.log(listed.stderr.toString().split("\n").slice(-5).join("\n"));
+  console.log(listed.error ? `could not run --cmd: ${listed.error.message}` : (listed.stderr ?? "").split("\n").slice(-5).join("\n"));
   process.exit(2);
 }
 
-const original = await Bun.file(filePath).bytes();
-const lines = new TextDecoder().decode(original).split("\n");
+const original = readFileSync(filePath);
+const lines = original.toString("utf8").split("\n");
 const target = lines[lineNumber - 1];
 const first = target === undefined ? -1 : target.indexOf(oldText);
 if (target === undefined || first === -1 || target.indexOf(oldText, first + 1) !== -1) {
@@ -186,43 +184,31 @@ if (target === undefined || first === -1 || target.indexOf(oldText, first + 1) !
 }
 // Slice, not String.replace: `$&`, `$$` and friends in --new must stay literal.
 lines[lineNumber - 1] = target.slice(0, first) + newText + target.slice(first + oldText.length);
-const mutated = new TextEncoder().encode(lines.join("\n"));
+const mutated = Buffer.from(lines.join("\n"), "utf8");
 console.log(`BEFORE ${lineNumber}: ${target.trim()}`);
 console.log(`AFTER  ${lineNumber}: ${lines[lineNumber - 1].trim()}`);
 
-await Bun.write(backupFile, original);
-await Bun.write(mutatedFile, mutated);
+writeFileSync(backupFile, original);
+writeFileSync(mutatedFile, mutated);
 console.log(`BACKUP ${backupFile}`);
 console.log(`MUTATED ${mutatedFile}`);
 
-const sameBytes = (left: Uint8Array, right: Uint8Array) => Buffer.from(left).equals(Buffer.from(right));
 let restored = false;
-let restoring: Promise<boolean> | undefined;
-/** One restore per run: a signal handler and `finally` share the same promise instead of racing. */
-const restore = (): Promise<boolean> => {
-  // A failed restore keeps the lock: the file may still be mutated, so no new run may start on it.
-  restoring ??= restoreOnce().then((ok) => {
-    if (!ok) keepLock = true;
-    return ok;
-  });
-  return restoring;
-};
-
 /** Writes the original back only if the file still holds our mutation. Returns false on any doubt. */
-async function restoreOnce(): Promise<boolean> {
+function restoreOnce() {
   try {
-    const current = await Bun.file(filePath).bytes();
-    if (sameBytes(current, original)) {
+    const current = readFileSync(filePath);
+    if (current.equals(original)) {
       restored = true;
-    } else if (sameBytes(current, mutated)) {
-      await Bun.write(filePath, original);
-      restored = sameBytes(await Bun.file(filePath).bytes(), original);
+    } else if (current.equals(mutated)) {
+      writeFileSync(filePath, original);
+      restored = readFileSync(filePath).equals(original);
     } else {
       console.log(`RESTORE-FAILED: ${filePath} changed during the run; not overwriting it`);
       return false;
     }
   } catch (error) {
-    console.log(`RESTORE-FAILED: ${(error as Error).message}`);
+    console.log(`RESTORE-FAILED: ${error.message}`);
     return false;
   }
   if (!restored) console.log("RESTORE-FAILED: the written bytes do not match the original");
@@ -231,66 +217,58 @@ async function restoreOnce(): Promise<boolean> {
   return restored;
 }
 
-let child: { kill(signal?: NodeJS.Signals): void } | undefined;
+/** One restore per run: a signal handler and `finally` share its result. */
+let restoreResult;
+function restore() {
+  if (restoreResult === undefined) {
+    restoreResult = restoreOnce();
+    // A failed restore keeps the lock: the file may still be mutated, so no new run may start on it.
+    if (!restoreResult) keepLock = true;
+  }
+  return restoreResult;
+}
+
+let child;
 for (const [signal, code] of [
   ["SIGINT", 130],
   ["SIGTERM", 143],
   ["SIGHUP", 129],
-] as const) {
-  process.on(signal, async () => {
+]) {
+  process.on(signal, () => {
     child?.kill(signal);
-    const ok = await restore();
+    const ok = restore();
     console.log(ok ? `RESTORED (after ${signal})` : `RESTORE-FAILED — the original is in ${backupFile}`);
     process.exit(ok ? code : 3);
   });
 }
 
-interface JsonResult {
-  status: string;
-  errors?: { message?: string; location?: { file: string; line: number } }[];
-}
-interface JsonSpec {
-  title: string;
-  tags?: string[];
-  tests: { projectName: string; results: JsonResult[] }[];
-}
-interface JsonSuite {
-  specs?: JsonSpec[];
-  suites?: JsonSuite[];
-}
-
-interface JsonReport {
-  suites?: JsonSuite[];
-  errors?: { message?: string }[];
-}
-
 /** The JSON report, or undefined when it is missing, truncated, or not the shape Playwright writes. */
-async function readReport(): Promise<JsonReport | undefined> {
+function readReport() {
   if (!existsSync(reportFile)) return undefined;
-  let parsed: unknown;
+  let parsed;
   try {
-    parsed = await Bun.file(reportFile).json();
+    parsed = JSON.parse(readFileSync(reportFile, "utf8"));
   } catch {
     return undefined; // Truncated or empty JSON: the caller reports INVALID.
   }
   if (!isRecord(parsed)) return undefined;
   const { suites, errors } = parsed;
   if (!optionalArrayOf(suites, isSuite) || !optionalArrayOf(errors, isRecord)) return undefined;
-  return { suites, errors: errors as JsonReport["errors"] };
+  return { suites, errors };
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+const isRecord = (value) => typeof value === "object" && value !== null;
 
 /** True when `value` is absent, or an array whose every element passes `check`. */
-function optionalArrayOf<T>(value: unknown, check: (item: unknown) => item is T): value is T[] | undefined {
+function optionalArrayOf(value, check) {
   return value === undefined || (Array.isArray(value) && value.every(check));
 }
 
-function isResult(value: unknown): value is JsonResult {
+function isResult(value) {
   return isRecord(value) && typeof value.status === "string" && optionalArrayOf(value.errors, isRecord);
 }
 
-function isSpec(value: unknown): value is JsonSpec {
+function isSpec(value) {
   if (!isRecord(value) || typeof value.title !== "string" || !Array.isArray(value.tests)) return false;
   return value.tests.every(
     (test) => isRecord(test) && typeof test.projectName === "string" && Array.isArray(test.results) && test.results.every(isResult),
@@ -298,11 +276,11 @@ function isSpec(value: unknown): value is JsonSpec {
 }
 
 /** Checks the whole tree, so `findTarget()` never meets a `null` suite or a spec without `tests`. */
-function isSuite(value: unknown): value is JsonSuite {
+function isSuite(value) {
   return isRecord(value) && optionalArrayOf(value.specs, isSpec) && optionalArrayOf(value.suites, isSuite);
 }
 
-function findTarget(suites: JsonSuite[] = []): JsonResult | undefined {
+function findTarget(suites = []) {
   for (const suite of suites) {
     for (const spec of suite.specs ?? []) {
       if (!spec.title.includes(grepText) && !(spec.tags ?? []).some((tag) => `@${tag}` === grepText || tag === grepText)) {
@@ -325,14 +303,30 @@ const excerpt = (message = "", count = 20) =>
     .slice(0, count)
     .join("\n");
 
+/** Runs the Playwright command. A command that cannot start settles too, so `finally` restores. */
+function runTest(args, runEnv) {
+  return new Promise((done) => {
+    const output = { stdout: "", stderr: "" };
+    child = spawn(command[0], args, { env: runEnv, stdio: ["ignore", "pipe", "pipe"] });
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].setEncoding("utf8");
+      child[stream].on("data", (chunk) => {
+        if (output[stream].length < MAX_OUTPUT_BYTES) output[stream] += chunk;
+      });
+    }
+    child.on("error", (error) => done({ ...output, stderr: `${output.stderr}${error.message}` }));
+    child.on("close", () => done(output));
+  });
+}
+
 let exitCode = 0;
 try {
   // A report left by an earlier run with the same --out must never be read as this run's result.
   rmSync(reportFile, { force: true });
-  await Bun.write(filePath, mutated);
-  const run = Bun.spawn(
+  writeFileSync(filePath, mutated);
+  const { stdout, stderr } = await runTest(
     [
-      ...command,
+      ...command.slice(1),
       specPath,
       "-g",
       grep,
@@ -342,14 +336,11 @@ try {
       "--reporter=list,json",
       `--output=${join(runDir, "pw")}`,
     ],
-    { env: { ...env, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile }, stdout: "pipe", stderr: "pipe" },
+    { ...env, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile },
   );
-  child = run;
-  const [stdout, stderr] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text()]);
-  await run.exited;
-  await Bun.write(logFile, `${stdout}\n--- stderr ---\n${stderr}`);
+  writeFileSync(logFile, `${stdout}\n--- stderr ---\n${stderr}`);
 
-  const report = await readReport();
+  const report = readReport();
   const result = findTarget(report?.suites);
   if (!report || (report.errors?.length ?? 0) > 0 || !result) {
     console.log(
@@ -369,8 +360,9 @@ try {
   }
   console.log(`LOG ${logFile}`);
 } finally {
-  const ok = await restore();
+  const ok = restore();
   console.log(ok ? "RESTORED" : `RESTORE-FAILED — the original is in ${backupFile}`);
   if (!ok) exitCode = 3;
 }
-process.exit(exitCode);
+// Not process.exit: a piped stdout is drained first.
+process.exitCode = exitCode;
