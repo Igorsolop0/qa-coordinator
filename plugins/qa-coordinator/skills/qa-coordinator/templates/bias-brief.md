@@ -1,16 +1,16 @@
 # Bias / blind-spot brief for <lane> (<profile>, family <family>)
 
 You are a blind reader. You have not seen the author's reasoning or any review, and you should not
-assume the work is right. Report only. Judge only what is pasted below.
+assume the work is right. Report only. Judge only what is in this message, attached files included
+(each follows a `=== FILE: path ===` header). Cite `path:line` of those files only.
 
 Requirement / scenario / acceptance criteria:
 <paste>
 
-Artifact (test plan, specs, page objects)<, file group: <group> when split>, every file with its path:
-<paste>
+Artifact (test plan, specs, page objects)<, file group: <group> when split>: the attached files
+<list every attached file and what it is; do not paste their content>
 
-Gate evidence (commands and real output):
-<paste>
+Gate evidence: <the attached gate.md, or "none">
 
 Look for:
 - cases the requirement implies but nothing checks (negative, boundary, permissions, error states, money rounding);
