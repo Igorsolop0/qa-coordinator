@@ -148,19 +148,6 @@ export const CLI_PRESETS = {
     supportsImages: false,
     notes: "Claude Pro / Max subscription via Claude Code CLI in plan mode with tools disabled",
   },
-  opencode: {
-    command: "opencode",
-    args: ["run", "--archived", "--agent", "plan"],
-    modelFlag: "--model",
-    promptMode: "stdin",
-    imageFlag: "--file",
-    loginCommand: "opencode auth login",
-    authProbe: ["auth", "list", "--format", "json"],
-    authProbeKind: "opencode-list",
-    gateway: true,
-    supportsImages: true,
-    notes: "OpenCode CLI plan agent; it calls the providers it is signed in to. File edits are denied; images attach with --file.",
-  },
 };
 
 export const DEFAULT_CONFIG = {
@@ -290,12 +277,6 @@ export const DEFAULT_CONFIG = {
           model: "grok-4.7",
           family: "xai",
         },
-      ],
-    },
-    opencode: {
-      description: "OpenCode CLI (multi-provider local auth)",
-      backends: [
-        { id: "opencode-cli", transport: "cli", preset: "opencode", model_env: "QA_OPENCODE_MODEL", model: "" },
       ],
     },
     ollama: {
@@ -448,11 +429,9 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     command: raw.command || preset?.command || null,
     args: Array.isArray(raw.args) ? raw.args : preset?.args ? [...preset.args] : null,
     modelFlag: raw.modelFlag || raw.model_flag || preset?.modelFlag || null,
-    systemFlag: raw.systemFlag || raw.system_flag || preset?.systemFlag || null,
     promptMode: raw.promptMode || raw.prompt_mode || preset?.promptMode || "stdin",
     loginCommand: raw.loginCommand || raw.login_command || preset?.loginCommand || null,
     authProbe: raw.authProbe || raw.auth_probe || preset?.authProbe || null,
-    authProbeKind: raw.authProbeKind || raw.auth_probe_kind || preset?.authProbeKind || "exit",
     imageFlag,
     supportsImages: raw.supportsImages ?? raw.supports_images ?? preset?.supportsImages ?? (transport !== "cli" || Boolean(imageFlag)),
     baseUrl,
@@ -466,7 +445,6 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     keyCheck: typeof raw.key_check === "string" && /^\/[A-Za-z0-9/_.-]{1,80}$/.test(raw.key_check)
       ? raw.key_check
       : raw.key_check !== false && raw.keyCheck !== false,
-    headers: raw.headers && typeof raw.headers === "object" ? raw.headers : {},
   };
 }
 
@@ -1002,24 +980,6 @@ function capAppend(current, chunk, max) {
   return next.length > max ? next.slice(0, max) : next;
 }
 
-function opencodeLoggedIn(stdout) {
-  const text = String(stdout || "").trim();
-  if (!text) return false;
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed)) return parsed.length > 0;
-    if (parsed && typeof parsed === "object") {
-      const lists = [parsed.credentials, parsed.integrations, parsed.accounts, parsed.providers].filter(Array.isArray);
-      if (lists.length) return lists.some((list) => list.length > 0);
-      if (typeof parsed.count === "number") return parsed.count > 0;
-    }
-  } catch {
-    // Fall through to text heuristics.
-  }
-  if (/\b0 credentials\b/i.test(text) || /no authenticated/i.test(text)) return false;
-  return /\b(stored|environment|oauth|api key)\b/i.test(text);
-}
-
 const authCache = new Map();
 
 export function clearAuthCache() {
@@ -1030,16 +990,13 @@ async function runAuthProbe(commandPath, backend, env, timeoutMs) {
   const result = await spawnCaptured(commandPath, backend.authProbe, { env: scrubbedEnv(env, backend), timeoutMs });
   if (result.error) return { state: "spawn-error", code: result.error.code || result.error.message };
   if (result.timedOut) return { state: "timeout", timeoutMs };
-  const loggedIn = backend.authProbeKind === "opencode-list"
-    ? result.status === 0 && opencodeLoggedIn(result.stdout)
-    : result.status === 0;
-  return { state: loggedIn ? "signed-in" : "signed-out" };
+  return { state: result.status === 0 ? "signed-in" : "signed-out" };
 }
 
 // Auth results live for AUTH_CACHE_TTL_MS, keyed by binary and probe. useCache: false probes again
 // and refills the entry.
 function checkCliAuth(commandPath, backend, env, { useCache = false, timeoutMs = AUTH_PROBE_TIMEOUT_MS } = {}) {
-  const key = JSON.stringify([commandPath, backend.authProbe, backend.authProbeKind]);
+  const key = JSON.stringify([commandPath, backend.authProbe]);
   const hit = authCache.get(key);
   if (useCache && hit && (hit.expires === null || hit.expires > Date.now())) return hit.promise;
   const entry = { expires: null, promise: null };
@@ -1309,8 +1266,7 @@ function loadImages(images = [], options = {}) {
 
 export function buildCliInvocation(backend, { prompt, system, model, images = [] }) {
   let effectivePrompt = prompt;
-  const usesSystemFlag = Boolean(system && backend.systemFlag);
-  if (system && !usesSystemFlag && !(backend.args || []).some((a) => a.includes("{{system}}"))) {
+  if (system && !(backend.args || []).some((a) => a.includes("{{system}}"))) {
     effectivePrompt = `<system>\n${system}\n</system>\n\n${prompt}`;
   }
 
@@ -1339,15 +1295,12 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
   if (model && backend.modelFlag && !templateArgs.some((a) => a.includes("{{model}}"))) {
     prefixArgs.push(backend.modelFlag, model);
   }
-  if (usesSystemFlag) {
-    prefixArgs.push(backend.systemFlag, system);
-  }
   if (images.length && backend.imageFlag) {
     for (const image of images) prefixArgs.push(backend.imageFlag, image);
   }
 
   let finalArgs;
-  if (backend.preset === "codex" || backend.preset === "opencode" || expandedArgs[0] === "exec" || expandedArgs[0] === "run") {
+  if (backend.preset === "codex" || expandedArgs[0] === "exec" || expandedArgs[0] === "run") {
     finalArgs = expandedArgs.length ? [expandedArgs[0], ...prefixArgs, ...expandedArgs.slice(1)] : [...prefixArgs];
   } else {
     finalArgs = [...prefixArgs, ...expandedArgs];
@@ -1505,10 +1458,7 @@ async function runOpenAiCompatibleBackend(backend, { prompt, system, model, imag
   const maxTokensParam = backend.maxTokensParam || (baseUrl.includes("api.openai.com") ? "max_completion_tokens" : "max_tokens");
   const payload = { model, messages, [maxTokensParam]: maxOut };
 
-  const headers = {
-    "Content-Type": "application/json",
-    ...backend.headers,
-  };
+  const headers = { "Content-Type": "application/json" };
   if (key) headers.Authorization = `Bearer ${key}`;
 
   const ctl = new AbortController();
@@ -1634,7 +1584,6 @@ async function runAnthropicApiBackend(backend, { prompt, system, model, images, 
         "Content-Type": "application/json",
         "x-api-key": key,
         "anthropic-version": ANTHROPIC_VERSION,
-        ...backend.headers,
       },
       body: JSON.stringify(payload),
       signal: ctl.signal,
@@ -1687,7 +1636,7 @@ export async function checkApiKey(backend, key, options = {}) {
   if (!baseUrl) return { check: "not-checked", note: "no base URL" };
   if (backend.keyCheck === false) return { check: "not-checked", note: "the key check is turned off for this provider" };
   let url = `${baseUrl}${typeof backend.keyCheck === "string" ? backend.keyCheck : "/models"}`;
-  const headers = { ...backend.headers };
+  const headers = {};
   if (backend.transport === "gemini-api") {
     headers["x-goog-api-key"] = key;
   } else if (backend.transport === "anthropic-api") {

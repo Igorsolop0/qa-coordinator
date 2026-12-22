@@ -27,7 +27,7 @@ const CHECK_IDS = [
   "playwright-config",
   "env-example",
   "api-spec",
-  "qa-skills",
+  "bundled-skills",
   "dual-review",
 ];
 
@@ -197,7 +197,7 @@ test("doctor on an empty project blocks nothing and names every gap with a fix",
     const checks = byId(report);
     assert.equal(checks["ready-profile"].status, "ok");
     assert.equal(checks["dual-review"].status, "missing");
-    assert.equal(checks["qa-skills"].status, "ok");
+    assert.equal(checks["bundled-skills"].status, "ok");
     for (const check of report.checks) {
       assert.ok(["required", "recommended"].includes(check.severity), check.id);
       assert.ok(["ok", "missing", "unknown"].includes(check.status), check.id);
@@ -569,8 +569,8 @@ test("bundled skills, dual-review, ready-profile and a broken project file", asy
   try {
     writeFileSync(box.configPath, JSON.stringify({ replace_defaults: true, profiles: { gpt: cliProfile("gpt", "openai", box.cli) } }));
     let checks = byId(await runDoctor({ env: box.env }));
-    assert.equal(checks["qa-skills"].status, "ok");
-    assert.match(checks["qa-skills"].detail, /7 QA skills/);
+    assert.equal(checks["bundled-skills"].status, "ok");
+    assert.match(checks["bundled-skills"].detail, /7 QA skills/);
     assert.equal(checks["dual-review"].status, "missing");
     assert.equal(checks["ready-profile"].status, "ok");
 
@@ -854,7 +854,7 @@ test("dual-review is ok only when two reviewer families remain for any author, a
   }
 });
 
-test("project_doctor and coordinator_status return the run directory", async () => {
+test("project_doctor returns the run directory", async () => {
   const box = sandbox();
   try {
     const env = { ...box.env, QA_COORDINATOR_RUN_DIR: "~/custom-runs" };
@@ -862,20 +862,17 @@ test("project_doctor and coordinator_status return the run directory", async () 
     assert.equal((await runDoctor({ env: box.env })).run_dir, join(box.root, "runs"));
     await withProcessEnv(env, async () => {
       assert.equal((await callTool("project_doctor", {})).run_dir, join(box.home, "custom-runs"));
-      assert.equal((await callTool("coordinator_status", {})).run_dir, join(box.home, "custom-runs"));
     });
     const { HOME, QA_COORDINATOR_RUN_DIR, ...rest } = box.env;
     await withProcessEnv({ ...rest, HOME: box.home }, async () => {
       delete process.env.QA_COORDINATOR_RUN_DIR;
-      assert.equal((await callTool("coordinator_status", {})).run_dir, join(box.home, ".qa-coordinator-runs"));
+      assert.equal((await callTool("project_doctor", {})).run_dir, join(box.home, ".qa-coordinator-runs"));
     });
 
     const mcp = spawnServer(box.env);
     try {
       const list = (await mcp.rpc("tools/list")).result.tools;
-      for (const name of ["project_doctor", "coordinator_status"]) {
-        assert.match(list.find((t) => t.name === name).description, /run_dir/, name);
-      }
+      assert.match(list.find((t) => t.name === "project_doctor").description, /run_dir/);
     } finally {
       mcp.close();
     }

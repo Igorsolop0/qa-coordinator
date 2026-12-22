@@ -561,12 +561,12 @@ export async function connectModel(args = {}, options = {}) {
       status: "open-the-page",
       url: page.url,
       expires_in_seconds: page.expires_in_seconds,
-      next: "no browser could be opened from here: show the user this address to open on this computer, and call coordinator_status after they say the key is saved",
+      next: "no browser could be opened from here: show the user this address to open on this computer, and call project_doctor with verbose: true after they say the key is saved",
     };
   }
   const outcome = await page.result;
   if (outcome.status === "connected") {
-    return { ...outcome, next: "the key works from the next call on, with no restart: call project_doctor or coordinator_status to see the profile" };
+    return { ...outcome, next: "the key works from the next call on, with no restart: call project_doctor with verbose: true to see the profile" };
   }
   if (outcome.status === "timeout") {
     return { ...outcome, next: "the page expired before a key was saved; call connect_model again when the user is ready" };

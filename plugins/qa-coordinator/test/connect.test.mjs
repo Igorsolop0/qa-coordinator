@@ -439,8 +439,11 @@ test("connect_model through the stdio server: paste on the page, ready with no r
   const box = sandbox({ DEEPSEEK_BASE_URL: provider.baseUrl });
   const mcp = spawnServer(box.env);
   try {
-    const before = await mcp.call("coordinator_status");
-    assert.equal(before.profiles.deepseek.ready, false);
+    const deepseek = async () => {
+      const out = await mcp.call("project_doctor", { verbose: true });
+      return { out, row: out.connections.find((c) => c.profile === "deepseek") };
+    };
+    assert.equal((await deepseek()).row.connected, false);
 
     const opened = await mcp.call("connect_model", { provider: "DeepSeek" });
     assert.equal(opened.status, "open-the-page");
@@ -450,16 +453,16 @@ test("connect_model through the stdio server: paste on the page, ready with no r
 
     const saved = await (await postJson(opened.url, { provider: "deepseek", key: GOOD })).json();
     assert.equal(saved.ok, true);
-    const after = await mcp.call("coordinator_status");
-    assert.equal(after.profiles.deepseek.ready, true, "the same server process sees the key");
-    assert.equal(after.profiles.deepseek.backends[0].key_source, "store");
-    assert.ok(!JSON.stringify(after).includes(GOOD));
+    const after = await deepseek();
+    assert.equal(after.row.connected, true, "the same server process sees the key");
+    assert.equal((await status(box.options)).profiles.deepseek.backends[0].key_source, "store");
+    assert.ok(!JSON.stringify(after.out).includes(GOOD));
 
     const unknown = await mcp.call("connect_model", { provider: "mistral", base_url: "https://api.mistral.ai/v1", model: "mistral-large-latest" });
     assert.match(await (await fetch(unknown.url)).text(), /"preset":\{"provider":"custom","name":"mistral","base_url":"https:\/\/api\.mistral\.ai\/v1","model":"mistral-large-latest"\}/);
 
     assert.deepEqual(await mcp.call("connect_model", { provider: "deepseek", forget: true }), { status: "forgotten", provider: "deepseek", key_env: "DEEPSEEK_API_KEY" });
-    assert.equal((await mcp.call("coordinator_status")).profiles.deepseek.ready, false);
+    assert.equal((await deepseek()).row.connected, false);
     assert.match((await mcp.call("connect_model", { forget: true })).error, /provider is required with forget/);
   } finally {
     mcp.close();
@@ -499,13 +502,14 @@ test("connect_model waits for the user when a browser opened and returns what wa
 test("ask_model sends nothing until the project names the vendors that may read its code", async () => {
   const provider = await startProvider();
   const box = sandbox({ DEEPSEEK_BASE_URL: provider.baseUrl, DEEPSEEK_API_KEY: GOOD });
+  mkdirSync(join(box.top, ".config", "qa-coordinator"), { recursive: true });
+  writeFileSync(join(box.top, ".config", "qa-coordinator", "models.json"), JSON.stringify({ limits: { max_calls_per_run: 1 } }));
   const mcp = spawnServer(box.env);
   try {
     const refused = await mcp.call("ask_model", { profile: "deepseek", prompt: "the code" });
     assert.match(refused.error, /has not said which model vendors may read its code, so nothing was sent/);
     assert.ok(refused.error.includes(join(box.project, "qa-coordinator.project.json")));
     assert.equal(provider.seen.length, 0);
-    assert.equal((await mcp.call("coordinator_status")).calls_used, 0, "a refused call uses no budget");
 
     writeFileSync(join(box.project, "qa-coordinator.project.json"), JSON.stringify({ allowed_families: ["google"] }));
     assert.match((await mcp.call("ask_model", { profile: "deepseek", prompt: "the code" })).error, /family "deepseek" is not allowed/);
