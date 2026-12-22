@@ -14,6 +14,7 @@ import {
   confineWorkingDirectory,
   consentMissing,
   loadConfig,
+  permittedProfile,
   projectDirectory,
   resolveRunOutputPath,
   runDirectory,
@@ -21,6 +22,7 @@ import {
   writeRunOutput,
 } from "./providers.mjs";
 import { runDoctor } from "./doctor.mjs";
+import { assemblePrompt, unverifiedCitations } from "./attachments.mjs";
 import { connectModel } from "./connect.mjs";
 
 const VERSION = "0.4.3";
@@ -193,12 +195,14 @@ const tools = [
   },
   {
     name: "ask_model",
-    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
+    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Never retype file content into the prompt: put paths in files and the server appends them. The answer's file:line citations are checked, and those that match nothing come back in unverified_citations. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
     inputSchema: {
       type: "object",
       properties: {
         profile: { type: "string", description: "Profile name from models.json or built-in defaults (e.g. gpt, gemini, deepseek, glm, claude, ollama)." },
-        prompt: { type: "string", description: "Prompt text to send." },
+        prompt: { type: "string", description: "Prompt text to send. Give this or prompt_path." },
+        prompt_path: { type: "string", description: "Instead of prompt: a file inside the project or run directory whose content is the prompt." },
+        files: { type: "array", items: { type: "string" }, description: "Files inside the project or run directory to append to the prompt, each under a header with its path. Relative paths resolve against cwd, else the project root. Secret and key files are refused; the whole prompt is capped at 400 KB." },
         system: { type: "string", description: "Optional system prompt." },
         model: { type: "string", description: "Optional model ID override. A gateway backend runs it and takes its family; a fixed-family backend ignores a model of another family." },
         timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
@@ -207,7 +211,7 @@ const tools = [
         output_path: { type: "string", description: "Optional file path inside QA_COORDINATOR_RUN_DIR (default ~/.qa-coordinator-runs)." },
         run_id: { type: "string", description: "Optional run id: scopes the call budget and marks the call record." },
       },
-      required: ["profile", "prompt"],
+      required: ["profile"],
     },
   },
 ];
@@ -243,8 +247,10 @@ function saveOutput(outputPath, text) {
 // The budget is checked and reserved before the first await, so parallel calls cannot pass it,
 // and a failed call gives its slot back.
 async function handleAsk(profile, args) {
-  if (typeof args.prompt !== "string" || !args.prompt.trim()) {
-    throw new Error("prompt is required");
+  const hasPrompt = typeof args.prompt === "string" && args.prompt.trim() !== "";
+  const hasPromptPath = typeof args.prompt_path === "string" && args.prompt_path.trim() !== "";
+  if (hasPrompt === hasPromptPath) {
+    throw new Error("prompt is required: give exactly one of prompt and prompt_path");
   }
   const cwd = args.cwd != null && args.cwd !== "" ? confineWorkingDirectory(args.cwd, process.env) : undefined;
   const outputPath = args.output_path != null && args.output_path !== ""
@@ -253,6 +259,12 @@ async function handleAsk(profile, args) {
   // Checked here as well as in askProfile, so that a refused call uses no budget.
   const { config } = loadConfig();
   if (!config.policy.allowed_families) throw new Error(consentMissing(process.env));
+  let sent = { prompt: args.prompt, attached: [] };
+  if (hasPromptPath || args.files?.length) {
+    // The policy comes first: a refused profile reads no file.
+    permittedProfile(profile, { model: args.model });
+    sent = assemblePrompt({ prompt: args.prompt, promptPath: args.prompt_path, files: args.files }, { base: cwd });
+  }
   const runId = runKey(args);
   const { perRun, perProcess } = callLimits();
   if (processCalls >= perProcess) {
@@ -275,11 +287,12 @@ async function handleAsk(profile, args) {
     output_path: outputPath,
     ...outcome,
     system: args.system ?? null,
-    prompt: args.prompt,
+    files: sent.attached.map((file) => file.label),
+    prompt: sent.prompt,
   });
   let r;
   try {
-    r = await askProfile(profile, args.prompt, {
+    r = await askProfile(profile, sent.prompt, {
       system: args.system,
       model: args.model,
       timeoutMs,
@@ -293,7 +306,14 @@ async function handleAsk(profile, args) {
     if (logPath && err instanceof Error) err.message += ` (call record: ${logPath})`;
     throw err;
   }
+  let unverified = [];
+  try {
+    unverified = unverifiedCitations(r.text, { cwd, attached: sent.attached });
+  } catch {
+    // The check is advice about the answer and never costs it.
+  }
   const logged = record({
+    ...(unverified.length ? { unverified_citations: unverified } : {}),
     ok: true,
     backend: r.backend,
     transport: r.transport,
@@ -318,6 +338,7 @@ async function handleAsk(profile, args) {
     saved_to: savedTo,
     ...logged,
     fallback_errors: r.fallback_errors,
+    ...(unverified.length ? { unverified_citations: unverified } : {}),
     text: r.text,
   };
 }

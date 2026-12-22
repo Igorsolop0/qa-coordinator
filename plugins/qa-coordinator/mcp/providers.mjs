@@ -1679,9 +1679,10 @@ export function consentMissing(env = process.env, projectDir) {
   return `this project has not said which model vendors may read its code, so nothing was sent. Ask the user once (project_doctor returns the question in review.consent), write their answer as "allowed_families" in ${file}, then call again`;
 }
 
-export async function askProfile(profileName, prompt, options = {}) {
+// The profile with the backends the project's policy lets the prompt reach. Throws when there is
+// none, so that a caller can refuse before it reads anything meant for the prompt.
+export function permittedProfile(profileName, options = {}) {
   const env = options.env || process.env;
-  const cwd = options.cwd ? confineWorkingDirectory(options.cwd, env) : undefined;
   const { config } = loadConfig({ configPath: options.configPath, env, projectDir: options.projectDir || projectDirectory(env) });
   const configured = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : null;
   if (!configured || configured.backends.length === 0) {
@@ -1692,20 +1693,25 @@ export async function askProfile(profileName, prompt, options = {}) {
   const allowed = config.policy.allowed_families;
   if (!allowed) throw new Error(consentMissing(env, options.projectDir));
   const blocked = [];
-  {
-    for (const backend of configured.backends) {
-      const routed = backendFamily(backend, resolveModel(backend, null, env), env);
-      const called = backendFamily(backend, resolveModel(backend, options.model, env), env);
-      if (routed.error || called.error) continue;
-      const subject = `backend "${backend.id}"`;
-      const denial = policyDenial(allowed, routed, subject) || policyDenial(allowed, called, subject);
-      if (denial) blocked.push({ backend, reason: denial.reason });
-    }
-    if (blocked.length === configured.backends.length) {
-      throw new Error(`profile "${profileName}" is not ready: ${blocked[0].reason}`);
-    }
+  for (const backend of configured.backends) {
+    const routed = backendFamily(backend, resolveModel(backend, null, env), env);
+    const called = backendFamily(backend, resolveModel(backend, options.model, env), env);
+    if (routed.error || called.error) continue;
+    const subject = `backend "${backend.id}"`;
+    const denial = policyDenial(allowed, routed, subject) || policyDenial(allowed, called, subject);
+    if (denial) blocked.push({ backend, reason: denial.reason });
+  }
+  if (blocked.length === configured.backends.length) {
+    throw new Error(`profile "${profileName}" is not ready: ${blocked[0].reason}`);
   }
   const profile = { ...configured, backends: configured.backends.filter((b) => !blocked.some((x) => x.backend === b)) };
+  return { config, profile, blocked };
+}
+
+export async function askProfile(profileName, prompt, options = {}) {
+  const env = options.env || process.env;
+  const cwd = options.cwd ? confineWorkingDirectory(options.cwd, env) : undefined;
+  const { config, profile, blocked } = permittedProfile(profileName, options);
 
   const limits = config.limits || {};
   const timeoutMs = options.timeoutMs || (limits.timeout_seconds || 300) * 1000;
