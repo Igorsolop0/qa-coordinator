@@ -16,12 +16,13 @@ const args = process.argv.slice(2);
 appendFileSync("calls.log", args.join(" ") + "\\n");
 if (args.includes("--list")) { console.log("  [web] > a.spec.ts:1:1 > guards the status"); process.exit(0); }
 const passed = readFileSync("a.spec.ts", "utf8").includes('"ok"') || existsSync("survive");
-if (existsSync("hang")) { writeFileSync("hanging", ""); setInterval(() => {}, 1000); }
+if (existsSync("hang") && (process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || !existsSync("mutations-only"))) { writeFileSync("hanging", ""); setInterval(() => {}, 1000); }
 else {
   const report = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   const result = passed ? { status: "passed" } : { status: "failed", errors: [{ message: "expected ok" }] };
   if (report) writeFileSync(report, JSON.stringify({ suites: [{ specs: [{ title: "guards the status", tests: [{ projectName: "web", results: [result] }] }] }] }));
   console.log(passed ? "  3 passed (1s)" : "  3 failed");
+  if (existsSync("skip")) console.log("  1 skipped");
   process.exit(passed ? 0 : 1);
 }
 `;
@@ -174,6 +175,45 @@ test("gate.mjs runs no mutation when the repeated run is red", () => {
     assert.equal(out.status, 1);
     assert.match(out.stdout, /NOT green[\s\S]*3 failed[\s\S]*Gate: FAIL[\s\S]*1 not run/);
     assert.doesNotMatch(out.stdout, /Mutation 1:/);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("gate.mjs forwards a signal, and the mutated file is restored", async () => {
+  const b = box();
+  try {
+    writeFileSync(join(b.dir, "hang"), "");
+    writeFileSync(join(b.dir, "mutations-only"), "");
+    writeFileSync(join(b.dir, "mutations.json"), JSON.stringify([{ file: "a.spec.ts", line: 1, old: '"ok"', new: '"no"', spec: "a.spec.ts", project: "web", grep: "guards the status" }]));
+    const gate = spawn(process.execPath, [GATE, `--test=${b.cmd} a.spec.ts`, "--mutations=mutations.json", `--cmd=${b.cmd}`], { cwd: b.dir, env: b.env, stdio: "ignore" });
+    const closed = new Promise((done) => gate.on("close", done));
+    await waitFor(join(b.dir, "hanging"));
+    assert.notEqual(b.spec(), SPEC);
+    gate.kill("SIGTERM");
+    assert.equal(await closed, 130);
+    assert.equal(b.spec(), SPEC);
+    assert.deepEqual(b.locks(), []);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("gate.mjs is not green with a skipped test, says when nothing was mutated, and takes no quotes", () => {
+  const b = box();
+  try {
+    const plain = b.gate([`--test=${b.cmd} a.spec.ts`]);
+    assert.equal(plain.status, 0, plain.stdout);
+    assert.match(plain.stdout, /PASS without mutation proof/);
+
+    writeFileSync(join(b.dir, "skip"), "");
+    const skipped = b.gate([`--test=${b.cmd} a.spec.ts`]);
+    assert.equal(skipped.status, 1);
+    assert.match(skipped.stdout, /1 skipped -> NOT green/);
+
+    const quoted = b.gate([`--test=${b.cmd} -g "two words"`]);
+    assert.equal(quoted.status, 64);
+    assert.match(quoted.stderr, /no quotes/);
   } finally {
     b.cleanup();
   }

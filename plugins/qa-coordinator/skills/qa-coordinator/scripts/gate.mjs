@@ -9,6 +9,8 @@
 // JSON array of {file, line, old, new, spec, project, grep}; --cmd, --env and --protect are passed to
 // mutate.mjs, and --env also applies to --test. --save writes the block to a file inside the run
 // directory, to attach to ask_model with `files`.
+// --test and --cmd are split on whitespace and run without a shell, so --test takes no quotes.
+// Green means exit 0, at least one test passed and none was flaky or skipped.
 // Exit codes: 0 green and every mutation failed the test, 1 otherwise, 3 restore failed, 64 usage.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -45,6 +47,7 @@ try {
   usage(err.message);
 }
 if (!options.test?.trim()) usage("missing --test");
+if (/["']/.test(options.test)) usage("--test is split on whitespace without a shell, so it takes no quotes; name the spec file, or a tag or project without spaces");
 if (!Array.isArray(mutations) || mutations.some((m) => MUTATION_KEYS.some((key) => m?.[key] === undefined))) {
   usage(`--mutations must be a JSON array of objects with ${MUTATION_KEYS.join(", ")}`);
 }
@@ -88,6 +91,9 @@ const stopIfInterrupted = () => {
   if (interrupted) process.exit(130);
 };
 
+// The only pointer to the backup of a file that may still be mutated.
+const restoreLines = (output) => output.split("\n").filter((line) => line.startsWith("RESTORE-FAILED"));
+
 const runId = `gate-${Date.now().toString(36)}`;
 const [command, ...testArgs] = options.test.trim().split(/\s+/);
 // npm keeps flags for itself unless they follow "--".
@@ -101,7 +107,7 @@ const counts = {};
 for (const [, count, word] of repeated.output.matchAll(/^\s*(\d+) (passed|failed|flaky|skipped|interrupted|did not run)\b/gm)) {
   counts[word] = Number(count);
 }
-const green = repeated.status === 0 && counts.passed > 0 && !counts.flaky;
+const green = repeated.status === 0 && counts.passed > 0 && !counts.flaky && !counts.skipped;
 
 const lines = [
   "## Gate evidence",
@@ -123,6 +129,10 @@ for (const [index, mutation] of green ? mutations.entries() : []) {
     ...options.protect.map((prefix) => `--protect=${prefix}`),
   ];
   const { status, output } = await run(process.execPath, [MUTATE, ...args]);
+  if (status === 3) {
+    console.log(restoreLines(output).join("\n") || "RESTORE-FAILED: restore the mutated file by hand");
+    process.exit(3);
+  }
   stopIfInterrupted();
   ran += 1;
   const restored = /^RESTORED/m.test(output);
@@ -130,11 +140,11 @@ for (const [index, mutation] of green ? mutations.entries() : []) {
   const verdict = restored && result === "FAILED" ? "failed" : restored && result === "PASSED" ? "survived" : "unproven";
   tally[verdict] += 1;
   lines.push("", `Mutation ${index + 1}: ${mutation.file}:${mutation.line} (test ${mutation.grep}) -> ${verdict}`);
-  lines.push(...output.trim().split("\n").filter((line) => !/^(BACKUP|MUTATED|LOG) /.test(line)).slice(0, 16).map((line) => `  ${line}`));
+  lines.push(...output.trim().split("\n").filter((line) => !/^(BACKUP|MUTATED|LOG) |^RESTORE-FAILED/.test(line)).slice(0, 16).map((line) => `  ${line}`));
   // The file may still hold a mutation: nothing else may run on this tree.
-  if (status === 3 || (/^BACKUP /m.test(output) && !restored)) {
+  if (/^BACKUP /m.test(output) && !restored) {
     restoreFailed = true;
-    lines.push("  RESTORE-FAILED: restore the file by hand before anything else runs");
+    lines.push(...restoreLines(output), "  RESTORE-FAILED: restore the file by hand before anything else runs");
     break;
   }
 }
@@ -142,7 +152,7 @@ for (const [index, mutation] of green ? mutations.entries() : []) {
 const passed = green && !restoreFailed && tally.failed === mutations.length;
 lines.push(
   "",
-  `Gate: ${passed ? "PASS" : "FAIL"}. Repeat run ${green ? "green" : "not green"}. Mutations: ${tally.failed} failed the test (check that each error is the mutated assertion), ${tally.survived} survived, ${tally.unproven} unproven, ${mutations.length - ran} not run.`,
+  `Gate: ${passed ? (mutations.length ? "PASS" : "PASS without mutation proof (no mutations given)") : "FAIL"}. Repeat run ${green ? "green" : "not green"}. Mutations: ${tally.failed} failed the test (check that each error is the mutated assertion), ${tally.survived} survived, ${tally.unproven} unproven, ${mutations.length - ran} not run.`,
 );
 
 let block = redactSecrets(lines.join("\n"));

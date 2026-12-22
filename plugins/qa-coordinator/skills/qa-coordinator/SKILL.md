@@ -21,6 +21,7 @@ allowed-tools:
   - Agent
   - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/ask-model.mjs" --check*)'
   - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/pw-test-review/scripts/mutate.mjs" *)'
+  - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/gate.mjs" *)'
   - Bash(date*)
   - Bash(git status*)
   - Bash(git diff*)
@@ -124,11 +125,13 @@ paste file content into a prompt. Use one folder per run inside `run_dir`.
      --protect <fixtures dir> --env <REPORTER_TOKEN>= --save <run folder>/gate.md
    ```
 
-   It runs the tests three times in a row without retries, then each mutation. The rules of
+   It runs the tests three times in a row without retries, then each mutation. `--test` takes no
+   quotes. The rules of
    `pw-test-review` § Mutation check apply: never against production. Run the project's typecheck
    and lint too, and put their result in the brief.
-2. **Diff.** `git diff --output=<run folder>/candidate.diff`. New untracked files are not in it;
-   attach them as they are.
+2. **Diff.** `git diff HEAD --output=<run folder>/candidate.diff -- <the reviewed paths>`. Name
+   the paths: the server cannot refuse a secret file inside a diff. New untracked files are not in
+   it; attach them as they are.
 3. **Brief.** Write `brief.md` in the run folder from
    `${CLAUDE_SKILL_DIR}/templates/review-brief.md`: the requirement, the criteria that apply, and
    the names of the attached files. To attach a reviewer skill's checklist, `cp` it from the plugin

@@ -94,7 +94,7 @@ test("ask_model refuses secrets, escapes, non-files and oversized prompts before
   symlinkSync(join(project, ".env"), join(project, "harmless.txt"));
   symlinkSync(join(top, "outside/data.txt"), join(project, "escape.txt"));
   linkSync(join(top, "outside/linked.txt"), join(project, "hard.txt"));
-  assert.equal(spawnSync("mkfifo", [join(project, "pipe.txt")]).status, 0);
+  assert.equal(spawnSync("/usr/bin/mkfifo", [join(project, "pipe.txt")]).status, 0);
 
   const refused = [
     [".env", /secret or key file/],

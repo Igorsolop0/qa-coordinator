@@ -97,7 +97,7 @@ export function assemblePrompt({ prompt, promptPath, files }, { env = process.en
 }
 
 const EXTENSIONS = "tsx?|jsx?|mjs|cjs|mts|cts|jsonc?|mdx?|ya?ml|py|java|kt|rb|go|rs|cs|php|swift|vue|svelte|astro|html|s?css|sql|sh|txt|toml|xml|gradle|feature|graphql|proto|ini|cfg|conf|diff|patch|c|h|cpp";
-const CITATION = new RegExp(`([\\w@~+$./()\\[\\]-]*[\\w)\\]]\\.(?:${EXTENSIONS}))(?::|#L)(\\d+)(?:-L?(\\d+))?`, "g");
+const CITATION = new RegExp(`([\\w@~+$./()\\[\\]-]{0,300}[\\w)\\]]\\.(?:${EXTENSIONS}))(?::|#L)(\\d+)(?:-L?(\\d+))?`, "g");
 
 function citationsIn(answer) {
   const found = new Map();
