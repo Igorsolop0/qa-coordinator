@@ -196,7 +196,7 @@ const tools = [
   },
   {
     name: "ask_model",
-    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Never retype file content into the prompt: put paths in files and the server appends them. The answer's file:line citations are checked, and those that match nothing come back in unverified_citations. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
+    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Never retype file content into the prompt: put paths in files and the server appends them. Citations in the answer are checked only in the path:line form; those that match nothing come back in unverified_citations. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
     inputSchema: {
       type: "object",
       properties: {

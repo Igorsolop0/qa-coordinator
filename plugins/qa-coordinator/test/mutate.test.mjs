@@ -11,18 +11,22 @@ const GATE = fileURLToPath(new URL("../skills/qa-coordinator/scripts/gate.mjs", 
 const SPEC = 'expect(status).toBe("ok");\n';
 
 // Stands in for `npx playwright test`: the "test" passes while the spec still expects "ok".
-const FAKE = `import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+const FAKE = `import { existsSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync("calls.log", args.join(" ") + "\\n");
 if (args.includes("--list")) { console.log("  [web] > a.spec.ts:1:1 > guards the status"); process.exit(0); }
+if (existsSync("wipe")) rmSync("test-results", { recursive: true, force: true });
 const passed = readFileSync("a.spec.ts", "utf8").includes('"ok"') || existsSync("survive");
-if (existsSync("hang") && (process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || !existsSync("mutations-only"))) { writeFileSync("hanging", ""); setInterval(() => {}, 1000); }
+if (existsSync("hang") && (args.includes("--trace=off") || !existsSync("mutations-only"))) { writeFileSync("hanging", ""); setInterval(() => {}, 1000); }
 else {
   const report = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   const result = passed ? { status: "passed" } : { status: "failed", errors: [{ message: "expected ok" }] };
-  if (report) writeFileSync(report, JSON.stringify({ suites: [{ specs: [{ title: "guards the status", tests: [{ projectName: "web", results: [result] }] }] }] }));
-  console.log(passed ? "  3 passed (1s)" : "  3 failed");
-  if (existsSync("skip")) console.log("  1 skipped");
+  // Like Playwright: one spec per repeat, and a setup project that is never repeated.
+  const repeat = args.includes("--repeat-each=3") && !existsSync("ignores-repeat") ? 3 : 1;
+  const spec = (title, projectName, status) => ({ title, file: "a.spec.ts", tests: [{ projectName, status, results: [result] }] });
+  const status = existsSync("skip") ? "skipped" : passed ? "expected" : "unexpected";
+  const specs = Array.from({ length: repeat }, () => spec("guards the status", "web", status));
+  if (report) writeFileSync(report, JSON.stringify({ config: { projects: [{ name: "setup", repeatEach: 1 }, { name: "web", repeatEach: repeat }] }, suites: [{ specs: [spec("sign in", "setup", "expected"), ...specs] }] }));
   process.exit(passed ? 0 : 1);
 }
 `;
@@ -45,7 +49,7 @@ function box() {
     run: (over) => spawnSync(process.execPath, [MUTATE, ...mutationArgs(over)], { cwd: dir, env, encoding: "utf8" }),
     gate: (args) => spawnSync(process.execPath, [GATE, ...args], { cwd: dir, env, encoding: "utf8" }),
     spec: () => readFileSync(join(dir, "a.spec.ts"), "utf8"),
-    locks: () => (existsSync(join(dir, "test-results/mutate-locks")) ? readdirSync(join(dir, "test-results/mutate-locks")) : []),
+    locks: () => (existsSync(join(dir, ".qa-mutate/locks")) ? readdirSync(join(dir, ".qa-mutate/locks")) : []),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -58,7 +62,7 @@ test("mutate.mjs runs the mutated test and restores the file and the lock", () =
     assert.match(out.stdout, /RESULT: FAILED \(failed\)[\s\S]*expected ok[\s\S]*\nRESTORED/);
     assert.equal(b.spec(), SPEC);
     assert.deepEqual(b.locks(), []);
-    assert.equal(readFileSync(join(b.dir, "test-results/mut-one/original.a.spec.ts"), "utf8"), SPEC);
+    assert.equal(readFileSync(join(b.dir, ".qa-mutate/mut-one/original.a.spec.ts.bak"), "utf8"), SPEC);
   } finally {
     b.cleanup();
   }
@@ -78,9 +82,9 @@ test("mutate.mjs refuses a protected path, a reused --out and a leftover mutatio
     assert.equal(reused.status, 2);
     assert.match(reused.stdout, /REFUSED: .*mut-one already exists/);
 
-    mkdirSync(join(b.dir, "test-results/mut-dead"));
-    writeFileSync(join(b.dir, "test-results/mut-dead/target"), "a.spec.ts");
-    writeFileSync(join(b.dir, "test-results/mut-dead/mutated.a.spec.ts"), SPEC);
+    mkdirSync(join(b.dir, ".qa-mutate/mut-dead"));
+    writeFileSync(join(b.dir, ".qa-mutate/mut-dead/target"), "a.spec.ts");
+    writeFileSync(join(b.dir, ".qa-mutate/mut-dead/mutated.a.spec.ts.bak"), SPEC);
     const leftover = b.run({ out: "two" });
     assert.equal(leftover.status, 2);
     assert.match(leftover.stdout, /still holds the mutation of mut-dead/);
@@ -149,7 +153,7 @@ test("gate.mjs prints the evidence of a repeated run and of each mutation", () =
     const out = b.gate(args);
     assert.equal(out.status, 0, out.stdout + out.stderr);
     assert.match(out.stdout, /## Gate evidence/);
-    assert.match(out.stdout, /exit 0 in [\d.]+ s: 3 passed -> green 3 times/);
+    assert.match(out.stdout, /exit 0 in [\d.]+ s: 1 of 1 tests passed 3 times, 1 ran once \(setup\), 0 runs failed, flaky or skipped -> green 3 times/);
     assert.match(out.stdout, /Mutation 1: a\.spec\.ts:1 \(test guards the status\) -> failed/);
     assert.match(out.stdout, /Gate: PASS/);
     assert.ok(!out.stdout.includes("very-secret-value"));
@@ -173,7 +177,7 @@ test("gate.mjs runs no mutation when the repeated run is red", () => {
     writeFileSync(join(b.dir, "mutations.json"), JSON.stringify([{ file: "a.spec.ts", line: 1, old: "broken", new: "x", spec: "a.spec.ts", project: "web", grep: "g" }]));
     const out = b.gate([`--test=${b.cmd} a.spec.ts`, "--mutations=mutations.json", `--cmd=${b.cmd}`]);
     assert.equal(out.status, 1);
-    assert.match(out.stdout, /NOT green[\s\S]*3 failed[\s\S]*Gate: FAIL[\s\S]*1 not run/);
+    assert.match(out.stdout, /0 of 1 tests passed 3 times[\s\S]*NOT green[\s\S]*Gate: FAIL[\s\S]*1 not run/);
     assert.doesNotMatch(out.stdout, /Mutation 1:/);
   } finally {
     b.cleanup();
@@ -209,11 +213,30 @@ test("gate.mjs is not green with a skipped test, says when nothing was mutated, 
     writeFileSync(join(b.dir, "skip"), "");
     const skipped = b.gate([`--test=${b.cmd} a.spec.ts`]);
     assert.equal(skipped.status, 1);
-    assert.match(skipped.stdout, /1 skipped -> NOT green/);
+    assert.match(skipped.stdout, /3 runs failed, flaky or skipped -> NOT green/);
+
+    rmSync(join(b.dir, "skip"));
+    writeFileSync(join(b.dir, "ignores-repeat"), "");
+    const once = b.gate([`--test=${b.cmd} a.spec.ts`]);
+    assert.equal(once.status, 1, once.stdout);
+    assert.match(once.stdout, /0 of 0 tests passed 3 times[\s\S]*NOT green/);
 
     const quoted = b.gate([`--test=${b.cmd} -g "two words"`]);
     assert.equal(quoted.status, 64);
     assert.match(quoted.stderr, /no quotes/);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("mutate.mjs keeps its backup and lock when the test run empties test-results", () => {
+  const b = box();
+  try {
+    writeFileSync(join(b.dir, "wipe"), "");
+    const out = b.run();
+    assert.match(out.stdout, /RESULT: FAILED[\s\S]*\nRESTORED/);
+    assert.equal(readFileSync(join(b.dir, ".qa-mutate/mut-one/original.a.spec.ts.bak"), "utf8"), SPEC);
+    assert.equal(readFileSync(join(b.dir, ".qa-mutate/.gitignore"), "utf8"), "*\n");
   } finally {
     b.cleanup();
   }

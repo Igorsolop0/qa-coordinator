@@ -10,7 +10,7 @@
 - Removed the `opencode` CLI preset and profile. A `models.json` that names it has to define the CLI itself (`command`, `args`, `gateway: true`).
 - Removed the `systemFlag` and `headers` backend options of `models.json`.
 - `project_doctor` answers briefly: non-ok checks and one line per ready profile. The full report needs `verbose: true`.
-- `mutate.ts` is now `mutate.mjs` and runs on Node 22 or newer instead of Bun.
+- `mutate.ts` is now `mutate.mjs` and runs on Node 22 or newer instead of Bun. Its backups and locks moved from `test-results/` to `.qa-mutate/`.
 - The doctor check `qa-skills` is now `bundled-skills`.
 
 ### Added

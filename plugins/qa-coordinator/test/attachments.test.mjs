@@ -121,12 +121,49 @@ test("ask_model refuses secrets, escapes, non-files and oversized prompts before
   assert.ok(!readdirSync(runs).includes("calls"), "a refused call leaves no record and takes no budget");
 }));
 
+test("ask_model judges secret-like names by the file type and every file by its content", () => box(async ({ project, ask, sent }) => {
+  const write = (name, text) => {
+    mkdirSync(dirname(join(project, name)), { recursive: true });
+    writeFileSync(join(project, name), text);
+  };
+  const byName = [".dev.vars", "prod.tfvars", ".htpasswd", "auth.json", "kubeconfig", ".env.bak", "server.pem.old", "api_token.txt", "client-secret.json", "config/env.yaml", "secrets/prod.yaml", "credentials.json.bak"];
+  for (const name of byName) {
+    write(name, "plain\n");
+    assert.match((await ask({ prompt: "review", files: [name] })).error, /secret or key file/, name);
+  }
+  const byContent = { "a.ts": "const k = 'sk-abcdefgh12345678';\n", "b.txt": "Authorization: Bearer abcdefgh12345678\n", "tokens.ts": "export const t = 'ghp-abcdefgh12345678';\n" };
+  for (const [name, text] of Object.entries(byContent)) {
+    write(name, text);
+    assert.match((await ask({ prompt: "review", files: [name] })).error, /looks like a key or token/, name);
+  }
+  assert.equal(sent(), null);
+
+  write("tokens.ts", "export const spacing = { small: 4 };\n");
+  write("environment/tokens.css", ":root { --gap: 4px; }\n");
+  const clean = await ask({ prompt: "review", files: ["tokens.ts", "environment/tokens.css"] });
+  assert.equal(clean.error, undefined);
+}));
+
 test("allowed_families is checked before any file is read", () => box(async ({ ask, sent, policy }) => {
   policy(["google"]);
   const out = await ask({ prompt: "review", files: ["no-such-file.ts"] });
   assert.match(out.error, /family "openai" is not allowed/);
   assert.equal(sent(), null);
 }));
+
+test("the citation check reads diff prefixes and hard-linked files", () => {
+  const top = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-diff-")));
+  try {
+    mkdirSync(join(top, "project/src"), { recursive: true });
+    writeFileSync(join(top, "project/src/x.ts"), "a\nb\n");
+    linkSync(join(top, "project/src/x.ts"), join(top, "project/src/linked.ts"));
+    const env = { HOME: top, QA_COORDINATOR_PROJECT_DIR: join(top, "project") };
+    assert.deepEqual(unverifiedCitations("a/src/x.ts:1 b/src/x.ts:2 src/linked.ts:2", { env }), []);
+    assert.deepEqual(unverifiedCitations("b/src/x.ts:3", { env }).map((c) => c.citation), ["b/src/x.ts:3"]);
+  } finally {
+    rmSync(top, { recursive: true, force: true });
+  }
+});
 
 test("the citation check accepts real lines and ignores what is not a file citation", () => {
   const top = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-cite-")));

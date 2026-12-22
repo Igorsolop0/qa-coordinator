@@ -20,8 +20,6 @@ allowed-tools:
   - Task
   - Agent
   - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/ask-model.mjs" --check*)'
-  - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/pw-test-review/scripts/mutate.mjs" *)'
-  - 'Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/gate.mjs" *)'
   - Bash(date*)
   - Bash(git status*)
   - Bash(git diff*)
@@ -126,7 +124,7 @@ paste file content into a prompt. Use one folder per run inside `run_dir`.
    ```
 
    It runs the tests three times in a row without retries, then each mutation. `--test` takes no
-   quotes. The rules of
+   quotes. It writes under `.qa-mutate/`, which ignores itself in git. The rules of
    `pw-test-review` § Mutation check apply: never against production. Run the project's typecheck
    and lint too, and put their result in the brief.
 2. **Diff.** `git diff HEAD --output=<run folder>/candidate.diff -- <the reviewed paths>`. Name
@@ -139,7 +137,8 @@ paste file content into a prompt. Use one folder per run inside `run_dir`.
 4. **Send.** `ask_model` with `prompt_path: "<run folder>/brief.md"` and `files`: the spec, the page
    objects, `candidate.diff`, `gate.md`. Never ask the reviewer to read the repository or run
    commands: a reviewer CLI denies those tools and answers with nothing.
-5. **Check the answer.** `unverified_citations` lists `file:line` references that match nothing.
+5. **Check the answer.** `unverified_citations` lists `path:line` references that match nothing.
+   Only that form is checked: a line named in words is not.
    Confirm a finding that rests on one in the code yourself, or drop it.
 
 ## Other QA work

@@ -10,10 +10,12 @@
 // mutate.mjs, and --env also applies to --test. --save writes the block to a file inside the run
 // directory, to attach to ask_model with `files`.
 // --test and --cmd are split on whitespace and run without a shell, so --test takes no quotes.
-// Green means exit 0, at least one test passed and none was flaky or skipped.
+// Green means exit 0, no test flaky or skipped, and the JSON report shows every test of a repeated
+// project passing 3 times. Dependency (setup) projects run once: Playwright does not repeat them.
 // Exit codes: 0 green and every mutation failed the test, 1 otherwise, 3 restore failed, 64 usage.
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { redactSecrets, resolveRunOutputPath, writeRunOutput } from "../../../mcp/providers.mjs";
@@ -98,22 +100,56 @@ const runId = `gate-${Date.now().toString(36)}`;
 const [command, ...testArgs] = options.test.trim().split(/\s+/);
 // npm keeps flags for itself unless they follow "--".
 if (command === "npm" && !testArgs.includes("--")) testArgs.push("--");
-const flags = ["--retries=0", "--repeat-each=3", "--reporter=list", `--output=test-results/${runId}`];
+const flags = ["--retries=0", "--repeat-each=3", "--reporter=list,json", `--output=test-results/${runId}`];
+// Outside test-results, which Playwright empties. The folder ignores itself in git.
+const reportDir = join(".qa-mutate", runId);
+mkdirSync(reportDir, { recursive: true });
+writeFileSync(join(".qa-mutate", ".gitignore"), "*\n");
+const reportFile = resolve(reportDir, "repeat.json");
 
 const started = Date.now();
-const repeated = await run(command, [...testArgs, ...flags], { ...process.env, ...extraEnv });
+const repeated = await run(command, [...testArgs, ...flags], { ...process.env, ...extraEnv, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile });
 stopIfInterrupted();
-const counts = {};
-for (const [, count, word] of repeated.output.matchAll(/^\s*(\d+) (passed|failed|flaky|skipped|interrupted|did not run)\b/gm)) {
-  counts[word] = Number(count);
+
+// What the report proves: each test of a repeated project ran and passed 3 times.
+function repeatProof() {
+  let report;
+  try {
+    report = JSON.parse(readFileSync(reportFile, "utf8"));
+  } catch {
+    return { proven: false, summary: "no JSON report, so the 3 runs are not proven" };
+  }
+  const repeated = new Set((report.config?.projects || []).filter((p) => p.repeatEach === 3).map((p) => p.name));
+  const specs = (suite) => [...(suite.specs || []), ...(suite.suites || []).flatMap(specs)];
+  const runs = new Map();
+  const counts = { once: 0, notPassed: 0 };
+  for (const spec of (report.suites || []).flatMap(specs)) {
+    for (const test of spec.tests || []) {
+      const passed = test.status === "expected" && test.results?.at(-1)?.status !== "skipped";
+      if (!passed) counts.notPassed += 1;
+      if (!repeated.has(test.projectName)) {
+        counts.once += 1;
+        continue;
+      }
+      const key = JSON.stringify([test.projectName, spec.file, spec.line, spec.column, spec.title]);
+      runs.set(key, (runs.get(key) || 0) + (passed ? 1 : 0));
+    }
+  }
+  const thrice = [...runs.values()].filter((count) => count >= 3).length;
+  const proven = runs.size > 0 && thrice === runs.size && counts.notPassed === 0 && !report.errors?.length;
+  return {
+    proven,
+    summary: `${thrice} of ${runs.size} tests passed 3 times, ${counts.once} ran once (setup), ${counts.notPassed} runs failed, flaky or skipped`,
+  };
 }
-const green = repeated.status === 0 && counts.passed > 0 && !counts.flaky && !counts.skipped;
+const proof = repeatProof();
+const green = repeated.status === 0 && proof.proven;
 
 const lines = [
   "## Gate evidence",
   "",
   `$ ${options.test.trim()} ${flags.slice(0, 2).join(" ")}`,
-  `exit ${repeated.status} in ${((Date.now() - started) / 1000).toFixed(1)} s: ${Object.entries(counts).map(([word, count]) => `${count} ${word}`).join(", ") || "no Playwright summary"} -> ${green ? "green 3 times" : "NOT green"}`,
+  `exit ${repeated.status} in ${((Date.now() - started) / 1000).toFixed(1)} s: ${proof.summary} -> ${green ? "green 3 times" : "NOT green"}`,
 ];
 if (!green) lines.push(...repeated.output.trim().split("\n").slice(-30).map((line) => `  ${line}`));
 

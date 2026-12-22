@@ -15,8 +15,8 @@
  * `--old`. `--cmd` is the project's Playwright command; `--env` turns reporting off for the run
  * (for example `--env REPORTER_TOKEN=` with the variable your reporter reads).
  *
- * Before mutating, the original bytes are saved to `test-results/mut-<id>/original.<name>` and the
- * mutated bytes to `mutated.<name>` next to it, so a hard-killed run can be restored safely by hand.
+ * Before mutating, the original bytes are saved to `.qa-mutate/mut-<id>/original.<name>` and the
+ * mutated bytes to `mutated.<name>.bak` next to it, so a hard-killed run can be restored safely by hand.
  * The file is restored in a `finally` block and on SIGINT/SIGTERM/SIGHUP, and only when it still
  * holds the mutated bytes, so a concurrent edit is never overwritten. Never git checkout.
  *
@@ -66,7 +66,9 @@ const oldText = a.old;
 const newText = a.new;
 const lineNumber = Number(a.line);
 
-const PROTECTED_PARTS = new Set([".claude", "node_modules", ".git"]);
+const PROTECTED_PARTS = new Set([".claude", "node_modules", ".git", ".qa-mutate"]);
+// Not under test-results: Playwright empties its output folder when a run starts.
+const WORK_DIR = ".qa-mutate";
 
 /** A path in the test folder that the mutation check may touch: test code, not fixtures, config or secrets. */
 function checkMutablePath(path) {
@@ -105,19 +107,36 @@ const targetPath = relative(process.cwd(), realpathSync(filePath));
 const realProblem = checkMutablePath(targetPath);
 if (realProblem) usage(`--file resolves to ${targetPath}, which ${realProblem}`);
 
-const runDir = join("test-results", `mut-${runId}`);
+const runDir = join(WORK_DIR, `mut-${runId}`);
 const reportFile = resolve(runDir, "report.json");
 const logFile = join(runDir, "run.log");
-const backupFile = join(runDir, `original.${basename(filePath)}`);
-const mutatedFile = join(runDir, `mutated.${basename(filePath)}`);
+// The .bak keeps Playwright from collecting a copied spec as a test.
+const backupFile = join(runDir, `original.${basename(filePath)}.bak`);
+const mutatedFile = join(runDir, `mutated.${basename(filePath)}.bak`);
 const targetFile = join(runDir, "target");
 
 // One run per target file, whatever --out says: without it, a second run could read the first run's
 // mutation as its "original" and later "restore" that mutation. The lock is a file created with `wx`
 // (fails if it exists) and is removed on exit, unless the restore failed. A hard kill leaves it behind.
-const lockDir = join("test-results", "mutate-locks");
+const lockDir = join(WORK_DIR, "locks");
 const lockFile = join(lockDir, `${createHash("sha256").update(targetPath).digest("hex").slice(0, 16)}.lock`);
+// Registered before the lock exists, so that no signal can end the run and leave a lock or a mutation.
+let child;
+let onSignal = () => {};
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+]) {
+  process.on(signal, () => {
+    child?.kill(signal);
+    process.exit(onSignal(signal) ?? code);
+  });
+}
+
 mkdirSync(lockDir, { recursive: true });
+if (!existsSync(join(WORK_DIR, ".gitignore"))) writeFileSync(join(WORK_DIR, ".gitignore"), "*\n");
+let lockHeld = false;
 try {
   writeFileSync(lockFile, `${targetPath}\n${runDir}\npid ${process.pid}\n`, { flag: "wx" });
 } catch (error) {
@@ -126,18 +145,19 @@ try {
   console.log("If that run is gone (hard kill), restore the file as SKILL.md says, then delete the lock.");
   process.exit(2);
 }
+lockHeld = true;
 let keepLock = false;
 process.on("exit", () => {
-  if (!keepLock) rmSync(lockFile, { force: true });
+  if (lockHeld && !keepLock) rmSync(lockFile, { force: true });
 });
 
 // A run left mutated by a hard kill: same target path, and the file still holds that run's mutation.
 // Reading it now as the "original" would make the restore write the mutation back and call it done.
 const current = readFileSync(filePath);
-const leftovers = existsSync("test-results") ? readdirSync("test-results").filter((dir) => dir.startsWith("mut-")) : [];
+const leftovers = readdirSync(WORK_DIR).filter((dir) => dir.startsWith("mut-"));
 for (const dir of leftovers) {
-  const meta = join("test-results", dir, "target");
-  const copy = join("test-results", dir, `mutated.${basename(filePath)}`);
+  const meta = join(WORK_DIR, dir, "target");
+  const copy = join(WORK_DIR, dir, `mutated.${basename(filePath)}.bak`);
   if (!existsSync(meta) || !existsSync(copy) || readFileSync(meta, "utf8") !== targetPath) continue;
   if (current.equals(readFileSync(copy))) {
     console.log(`REFUSED: ${filePath} still holds the mutation of ${dir}; restore it from that run's original first`);
@@ -146,7 +166,6 @@ for (const dir of leftovers) {
 }
 
 // Atomic and not recursive: an existing run directory fails, so a reused --out never overwrites a backup.
-mkdirSync("test-results", { recursive: true });
 try {
   mkdirSync(runDir);
 } catch (error) {
@@ -228,20 +247,6 @@ function restore() {
   return restoreResult;
 }
 
-let child;
-for (const [signal, code] of [
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
-  ["SIGHUP", 129],
-]) {
-  process.on(signal, () => {
-    child?.kill(signal);
-    const ok = restore();
-    console.log(ok ? `RESTORED (after ${signal})` : `RESTORE-FAILED — the original is in ${backupFile}`);
-    process.exit(ok ? code : 3);
-  });
-}
-
 /** The JSON report, or undefined when it is missing, truncated, or not the shape Playwright writes. */
 function readReport() {
   if (!existsSync(reportFile)) return undefined;
@@ -318,6 +323,14 @@ function runTest(args, runEnv) {
     child.on("close", () => done(output));
   });
 }
+
+// Signals that arrived while the list run blocked are delivered before the file changes.
+await new Promise((done) => setImmediate(done));
+onSignal = (signal) => {
+  const ok = restore();
+  console.log(ok ? `RESTORED (after ${signal})` : `RESTORE-FAILED — the original is in ${backupFile}`);
+  return ok ? undefined : 3;
+};
 
 let exitCode = 0;
 try {

@@ -1,17 +1,22 @@
 // Files that ask_model reads from disk into a prompt, so that the caller never retypes them, and
 // the check of the file:line citations in the answer. Reading is confined like every other path.
 
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { confinePath, projectDirectory, readConfinedFile, runDirectory } from "./providers.mjs";
+import { confinePath, projectDirectory, readConfinedFile, redactSecrets, runDirectory } from "./providers.mjs";
 
 export const MAX_PROMPT_BYTES = 400 * 1024;
 const MAX_CITATIONS = 200;
 const MAX_UNVERIFIED = 20;
 
-// Folders and names that usually hold keys, tokens or signed-in browser sessions.
+// Folders and names that hold keys, tokens or signed-in browser sessions, whatever they contain.
 const SECRET_FOLDERS = new Set([".git", ".ssh", ".aws", ".gnupg", ".kube", ".auth"]);
-const SECRET_NAME = /^(\.env.*|.*\.env|.*\.(pem|key|p12|pfx|jks|keystore|ppk)|id_(rsa|dsa|ecdsa|ed25519).*|\.npmrc|\.netrc|\.pypirc|\.git-credentials|keys\.json|(credentials|secrets?)(\.(json|ya?ml|toml|ini|txt|csv))?|storage[-_.]?state.*\.json)$/i;
+const SECRET_NAME = /^(\.env.*|.*\.env|\.dev\.vars.*|.*\.tfvars(\.json)?|\.htpasswd|auth\.json|.*kubeconfig.*|.*\.(pem|key|p12|pfx|jks|keystore|ppk)|id_(rsa|dsa|ecdsa|ed25519).*|\.npmrc|\.netrc|\.pypirc|\.git-credentials|keys\.json|storage[-_.]?state.*\.json)$/i;
+const BACKUP_SUFFIX = /(\.(bak|old|orig|backup)|~)+$/i;
+// A word that marks a data or config file, or its folder, as holding secrets. Source code is judged
+// by its content instead: tokens.ts is usually design tokens.
+const SECRET_WORD = /(^|[._-])(env|secrets?|credentials?|tokens?)([._-]|$)/i;
+const SOURCE_FILE = /\.(tsx?|jsx?|mjs|cjs|mts|cts|py|java|kt|rb|go|rs|cs|php|swift|vue|svelte|astro|s?css|html|mdx?|feature|diff|patch)$/i;
 const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 
 function realOrResolved(path) {
@@ -36,7 +41,9 @@ function labelOf(path, env) {
 
 function looksSecret(label) {
   const parts = label.split("/");
-  return SECRET_NAME.test(parts.at(-1)) || parts.slice(0, -1).some((part) => SECRET_FOLDERS.has(part.toLowerCase()));
+  const name = parts.pop().replace(BACKUP_SUFFIX, "");
+  if (SECRET_NAME.test(name) || parts.some((part) => SECRET_FOLDERS.has(part.toLowerCase()))) return true;
+  return !SOURCE_FILE.test(name) && [...parts, name].some((part) => SECRET_WORD.test(part));
 }
 
 function lineCount(text) {
@@ -61,11 +68,13 @@ function readAttachment(target, kind, room, { env, base }) {
   if (!info.isFile()) throw new Error(`${kind} is not a regular file: ${target}`);
   const tooBig = () => new Error(`${kind} ${target} takes the prompt over ${MAX_PROMPT_BYTES} bytes; attach fewer files, or split the review by file group`);
   if (info.size > room) throw tooBig();
-  const { data } = readConfinedFile(path, roots, { env, label: kind });
+  const { path: opened, data } = readConfinedFile(path, roots, { env, label: kind });
+  if (opened !== path) throw new Error(`${kind} changed while it was read, nothing sent: ${target}`);
   if (data.length > room) throw tooBig();
   if (data.includes(0)) throw new Error(`${kind} is a binary file (send screenshots as images): ${target}`);
   const text = data.toString("utf8");
   if (PRIVATE_KEY.test(text)) throw new Error(`${kind} holds a private key and is never sent: ${target}`);
+  if (redactSecrets(text, env) !== text) throw new Error(`${kind} holds what looks like a key or token and is never sent: ${target}`);
   return { label: labelOf(path, env), path, text, bytes: data.length };
 }
 
@@ -97,7 +106,7 @@ export function assemblePrompt({ prompt, promptPath, files }, { env = process.en
 }
 
 const EXTENSIONS = "tsx?|jsx?|mjs|cjs|mts|cts|jsonc?|mdx?|ya?ml|py|java|kt|rb|go|rs|cs|php|swift|vue|svelte|astro|html|s?css|sql|sh|txt|toml|xml|gradle|feature|graphql|proto|ini|cfg|conf|diff|patch|c|h|cpp";
-const CITATION = new RegExp(`([\\w@~+$./()\\[\\]-]{0,300}[\\w)\\]]\\.(?:${EXTENSIONS}))(?::|#L)(\\d+)(?:-L?(\\d+))?`, "g");
+const CITATION = new RegExp(`([\\w@~+$./()\\[\\]-]{0,300}[\\w)\\]]\\.(?:${EXTENSIONS})):(\\d+)(?:-(\\d+))?`, "g");
 
 function citationsIn(answer) {
   const found = new Map();
@@ -116,28 +125,33 @@ function citationsIn(answer) {
 }
 
 // The line count of a file the citation may mean, or null. Nothing outside the roots is opened.
+// Hard links are counted: package managers make them, and no content leaves the machine here.
 function linesAt(path, base, { env }) {
-  const roots = [projectDirectory(env), runDirectory(env)];
   try {
-    const confined = confinePath(path, roots, { base, env });
-    if (!statSync(confined).isFile() || statSync(confined).size > 4 * MAX_PROMPT_BYTES) return null;
-    return lineCount(readConfinedFile(confined, roots, { env }).data.toString("utf8"));
+    const confined = confinePath(path, [projectDirectory(env), runDirectory(env)], { base, env });
+    const info = statSync(confined);
+    if (!info.isFile() || info.size > 4 * MAX_PROMPT_BYTES) return null;
+    return lineCount(readFileSync(confined, "utf8"));
   } catch {
     return null;
   }
 }
 
-// The file:line citations of an answer that match no attached file and no file under cwd or the
+// The path:line citations (only that form) of an answer that match no attached file and no file under cwd or the
 // project root. A reviewer that cites what does not exist is guessing.
 export function unverifiedCitations(answer, { env = process.env, cwd, attached = [] } = {}) {
   const unverified = [];
   for (const [citation, { path, first, last }] of citationsIn(String(answer))) {
-    const short = path.replace(/^\.\//, "");
-    const counts = attached
-      .filter((file) => file.label === short || file.label.endsWith(`/${short}`))
-      .map((file) => file.lines);
-    for (const base of new Set([cwd || projectDirectory(env), projectDirectory(env)])) {
-      counts.push(linesAt(path, base, { env }));
+    const counts = [];
+    // A reviewer of a diff cites a/path and b/path.
+    for (const candidate of new Set([path, path.replace(/^[ab]\//, "")])) {
+      const short = candidate.replace(/^\.\//, "");
+      counts.push(...attached
+        .filter((file) => file.label === short || file.label.endsWith(`/${short}`))
+        .map((file) => file.lines));
+      for (const base of new Set([cwd || projectDirectory(env), projectDirectory(env)])) {
+        counts.push(linesAt(candidate, base, { env }));
+      }
     }
     const existing = counts.filter((count) => count !== null);
     if (existing.some((count) => first >= 1 && last >= first && last <= count)) continue;

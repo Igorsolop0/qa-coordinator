@@ -42,7 +42,6 @@ const FORBIDDEN_PROJECT_KEYS = new Set([
   "transport",
   "backend",
   "preset",
-  "headers",
   "promptMode",
   "prompt_mode",
 ]);
