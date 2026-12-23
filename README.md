@@ -4,7 +4,7 @@ Multi-model QA coordinator plugin and zero-dependency local stdio MCP server for
 
 Built to sit on top of [`qa-skills`](https://github.com/Igorsolop0/qa-claude-skills) for Playwright API and E2E workflows. Before a run starts, `project_doctor` checks that the project has stated what the run needs. Then a `qa-skills:*` skill writes the tests, models from other families review them and read them for blind spots, and a deterministic gate built from the project's own commands decides.
 
-## Features (v0.2.0)
+## Features (v0.4.3)
 
 - **Project check first:** `project_doctor` reads the project's instruction file and `qa-coordinator.project.json`. A missing required item stops the run before any model sees project code, with a fix for each item.
 - **CLI subscriptions:** reuse existing logins of the official CLIs (`codex`, `agy`, `gemini`, `claude`, `opencode`) in read-only or plan mode. No API keys or OAuth shims needed.

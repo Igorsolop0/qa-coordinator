@@ -165,17 +165,25 @@ function spawnServer(env) {
   return { rpc, close: () => { rl.close(); child.kill("SIGTERM"); } };
 }
 
-test("doctor on an empty project reports every required gap with a fix", async () => {
+test("doctor on an empty project blocks nothing and names every gap with a fix", async () => {
   const box = sandbox();
   try {
     const report = await runDoctor({ env: box.env });
     assert.equal(report.project_dir, box.project);
     assert.equal(report.test_dir, box.project);
     assert.equal(report.instruction_file, null);
-    assert.equal(report.ok, false);
+    assert.equal(report.ok, true);
     assert.deepEqual(report.checks.map((c) => c.id), CHECK_IDS);
-    assert.deepEqual(report.missing_required, ["instructions", "project-profile", "gate-commands", "model-policy"]);
+    assert.deepEqual(report.missing_required, []);
+    assert.deepEqual(report.gate_commands, { source: null, file: null, section: null, cwd: null, package_manager: null, commands: [] });
+    assert.equal(report.review.state, "needs-consent");
+    assert.equal(report.review.consent.key, "allowed_families");
+    assert.equal(report.review.consent.write_to, join(box.project, "qa-coordinator.project.json"));
     assert.deepEqual(report.missing_recommended, [
+      "instructions",
+      "project-profile",
+      "gate-commands",
+      "model-policy",
       "test-conventions",
       "skills-table",
       "boundaries",
@@ -189,7 +197,7 @@ test("doctor on an empty project reports every required gap with a fix", async (
     const checks = byId(report);
     assert.equal(checks["ready-profile"].status, "ok");
     assert.equal(checks["dual-review"].status, "missing");
-    assert.equal(checks["qa-skills"].status, "unknown");
+    assert.equal(checks["qa-skills"].status, "ok");
     for (const check of report.checks) {
       assert.ok(["required", "recommended"].includes(check.severity), check.id);
       assert.ok(["ok", "missing", "unknown"].includes(check.status), check.id);
@@ -202,11 +210,13 @@ test("doctor on an empty project reports every required gap with a fix", async (
         assert.ok(check.fix.trim() && !check.fix.includes("\n"), `${check.id} needs a one-line fix`);
       }
     }
-    assert.match(checks.instructions.fix, /qa-skills:pw-project-bootstrap/);
+    assert.match(checks.instructions.fix, /qa-coordinator:pw-project-bootstrap/);
     for (const section of ["AGENTS.md", "Project profile", "Gate commands", "Test conventions", "Skills", "Boundaries"]) {
       assert.ok(checks.instructions.fix.includes(section), section);
     }
-    assert.match(checks["model-policy"].fix, /"allowed_families": \["google","openai"\]/);
+    assert.doesNotMatch(checks["model-policy"].fix, /"allowed_families": \[/);
+    assert.match(checks["model-policy"].fix, /ask the user once which model families may receive this project's code/);
+    assert.match(checks["model-policy"].fix, /connected now: google, openai/);
     assert.ok(checks["model-policy"].fix.includes(join(box.project, "qa-coordinator.project.json")));
   } finally {
     box.cleanup();
@@ -554,23 +564,15 @@ test("route_qa_task adds project sensitive_terms as whole words and respects the
   }
 });
 
-test("qa-skills, dual-review, ready-profile and a broken project file", async () => {
+test("bundled skills, dual-review, ready-profile and a broken project file", async () => {
   const box = sandbox();
   try {
     writeFileSync(box.configPath, JSON.stringify({ replace_defaults: true, profiles: { gpt: cliProfile("gpt", "openai", box.cli) } }));
-    box.installPlugins("{ not json");
     let checks = byId(await runDoctor({ env: box.env }));
-    assert.equal(checks["qa-skills"].status, "unknown");
+    assert.equal(checks["qa-skills"].status, "ok");
+    assert.match(checks["qa-skills"].detail, /7 QA skills/);
     assert.equal(checks["dual-review"].status, "missing");
     assert.equal(checks["ready-profile"].status, "ok");
-
-    box.installPlugins({ version: 2, plugins: { "other@team-tools": [{ scope: "user" }], "qa-skills@team-tools": [] } });
-    checks = byId(await runDoctor({ env: box.env }));
-    assert.equal(checks["qa-skills"].status, "missing");
-    assert.match(checks["qa-skills"].fix, /qa-skills/);
-
-    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
-    assert.equal(byId(await runDoctor({ env: box.env }))["qa-skills"].status, "ok");
 
     box.write("qa-coordinator.project.json", { allowed_families: ["xai"] });
     checks = byId(await runDoctor({ env: box.env }));
@@ -607,8 +609,8 @@ test("project_doctor runs through the stdio server", async () => {
     const empty = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
     assert.equal(empty.result.isError, undefined);
     const emptyReport = JSON.parse(empty.result.content[0].text);
-    assert.equal(emptyReport.ok, false);
-    assert.ok(emptyReport.missing_required.includes("instructions"));
+    assert.equal(emptyReport.ok, true);
+    assert.ok(emptyReport.missing_recommended.includes("instructions"));
 
     writeCompleteProject(box);
     const full = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
@@ -879,5 +881,156 @@ test("project_doctor and coordinator_status return the run directory", async () 
     }
   } finally {
     box.cleanup();
+  }
+});
+
+test("the doctor lists every profile's connection and the step that connects it", async () => {
+  const seed = sandbox();
+  const box = sandbox({
+    gpt: cliProfile("gpt", "openai", seed.cli),
+    gemini: cliProfile("gemini", "google", seed.cli),
+    codexless: { family: "xai", backends: [{ id: "absent-cli", transport: "cli", command: "absent-cli", args: [], promptMode: "stdin", family: "xai", loginCommand: "absent-cli login" }] },
+    keyless: { family: "deepseek", backends: [{ id: "keyless-api", transport: "openai-compatible", base_url: "https://api.example.test/v1", api_key_env: "QA_TEST_ABSENT_KEY", model: "deepseek-x", family: "deepseek" }] },
+  });
+  try {
+    const open = await runDoctor({ env: box.env });
+    const byProfile = Object.fromEntries(open.connections.map((c) => [c.profile, c]));
+    assert.deepEqual(Object.keys(byProfile), ["gpt", "gemini", "codexless", "keyless"]);
+    assert.deepEqual(byProfile.gpt, { profile: "gpt", family: "openai", connected: true, allowed: null, via: "gpt-cli", reason: null, how_to_connect: [] });
+    assert.equal(byProfile.codexless.connected, false);
+    assert.equal(byProfile.codexless.via, null);
+    assert.match(byProfile.codexless.reason, /absent-cli.*not found/);
+    assert.deepEqual(byProfile.codexless.how_to_connect, ["install absent-cli, then absent-cli login"]);
+    assert.equal(byProfile.keyless.connected, false);
+    assert.match(byProfile.keyless.reason, /QA_TEST_ABSENT_KEY is not set/);
+    assert.deepEqual(byProfile.keyless.how_to_connect, [`call connect_model with provider "keyless" and paste the key in the page it opens (or export QA_TEST_ABSENT_KEY=... before Claude Code starts)`]);
+
+    box.write("qa-coordinator.project.json", { allowed_families: ["openai"] });
+    const limited = await runDoctor({ env: box.env });
+    const after = Object.fromEntries(limited.connections.map((c) => [c.profile, c]));
+    assert.equal(after.gpt.allowed, true);
+    assert.equal(after.gemini.connected, true, "signed in, although the project does not allow its family");
+    assert.equal(after.gemini.allowed, false);
+    assert.equal(after.gemini.via, "gemini-cli");
+    assert.match(after.gemini.reason, /"google" is not allowed/);
+    assert.deepEqual(after.gemini.how_to_connect, []);
+    assert.equal(after.keyless.allowed, false);
+  } finally {
+    box.cleanup();
+    seed.cleanup();
+  }
+});
+
+test("without a test_dir the doctor finds the test folder by framework config, whatever it is called", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", "# Root rules\n");
+    box.write("checks/playwright.config.ts", "export default {};\n");
+    box.write("checks/AGENTS.md", COMPLETE_AGENTS);
+    box.write("node_modules/pkg/playwright.config.ts", "export default {};\n");
+    box.write(".cache/playwright.config.ts", "export default {};\n");
+    box.write("a/b/c/d/playwright.config.ts", "export default {};\n");
+    box.write("tests/readme.txt", "a folder name alone does not outrank a config\n");
+
+    const report = await runDoctor({ env: box.env });
+    assert.equal(report.test_dir, join(box.project, "checks"));
+    assert.equal(report.test_dir_source, "detected");
+    assert.deepEqual(report.test_dir_candidates, [
+      { path: "checks", frameworks: ["playwright"], evidence: "playwright.config.ts", instruction_file: true },
+    ]);
+    assert.deepEqual(report.frameworks, ["playwright"]);
+    assert.equal(report.instruction_file, join(box.project, "checks", "AGENTS.md"));
+    const checks = byId(report);
+    assert.equal(checks["project-profile"].status, "ok");
+    assert.equal(checks["playwright-config"].status, "ok");
+    assert.match(checks.instructions.detail, /test_dir was detected: checks \(playwright\.config\.ts\)/);
+    assert.match(checks.instructions.detail, /"test_dir"/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("several test folders are listed and none is picked; an explicit test_dir or a root config ends the search", async () => {
+  const box = sandbox();
+  try {
+    box.write("AGENTS.md", "# Root rules\n");
+    box.write("qa/playwright.config.ts", "export default {};\n");
+    box.write("qa/AGENTS.md", "# QA rules\n");
+    box.write("apps/web/e2e/cypress.config.mjs", "export default {};\n");
+    box.write("legacy/wdio.conf.js", "exports.config = {};\n");
+
+    const report = await runDoctor({ env: box.env });
+    assert.equal(report.test_dir, box.project);
+    assert.equal(report.test_dir_source, "project-root");
+    assert.deepEqual(report.test_dir_candidates, [
+      { path: "apps/web/e2e", frameworks: ["cypress"], evidence: "cypress.config.mjs", instruction_file: false },
+      { path: "legacy", frameworks: ["webdriverio"], evidence: "wdio.conf.js", instruction_file: false },
+      { path: "qa", frameworks: ["playwright"], evidence: "playwright.config.ts", instruction_file: true },
+    ]);
+    const fix = byId(report)["playwright-config"].fix;
+    assert.match(fix, /apps\/web\/e2e \(cypress\), legacy \(webdriverio\), qa \(playwright\)/);
+    assert.match(fix, /test_dir/);
+
+    const chosen = await runDoctor({ env: box.env, testDir: "qa" });
+    assert.equal(chosen.test_dir_source, "argument");
+    assert.deepEqual(chosen.test_dir_candidates, []);
+    assert.equal(chosen.instruction_file, join(box.project, "qa", "AGENTS.md"));
+
+    box.write("qa-coordinator.project.json", { test_dir: "legacy" });
+    const fromFile = await runDoctor({ env: box.env });
+    assert.equal(fromFile.test_dir_source, "project-file");
+    assert.deepEqual(fromFile.frameworks, ["webdriverio"]);
+    const legacy = byId(fromFile)["playwright-config"];
+    assert.equal(legacy.status, "missing");
+    assert.match(legacy.detail, /found webdriverio/);
+    assert.match(legacy.fix, /bundled writer skills produce Playwright tests/);
+    rmSync(join(box.project, "qa-coordinator.project.json"));
+
+    box.write("playwright.config.ts", "export default {};\n");
+    const rooted = await runDoctor({ env: box.env });
+    assert.equal(rooted.test_dir, box.project);
+    assert.equal(rooted.test_dir_source, "project-root");
+    assert.deepEqual(rooted.test_dir_candidates, []);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("with no framework config the doctor falls back to manifests, then to folder names", async () => {
+  const selenium = sandbox();
+  const named = sandbox();
+  const bare = sandbox();
+  try {
+    selenium.write("package.json", { name: "app" });
+    selenium.write("autotests/requirements.txt", "pytest==8.0\nselenium==4.21\n");
+    selenium.write("tests/unit.txt", "not looked at once a manifest names a framework\n");
+    const bySelenium = await runDoctor({ env: selenium.env });
+    assert.equal(bySelenium.test_dir_source, "detected");
+    assert.equal(bySelenium.test_dir, join(selenium.project, "autotests"));
+    assert.deepEqual(bySelenium.test_dir_candidates, [
+      { path: "autotests", frameworks: ["selenium"], evidence: "requirements.txt names selenium", instruction_file: false },
+    ]);
+    assert.deepEqual(bySelenium.frameworks, ["selenium"]);
+
+    named.write("src/index.js", "");
+    named.write("e2e/login.spec.js", "");
+    named.write("packages/api/tests/health.test.js", "");
+    const byName = await runDoctor({ env: named.env });
+    assert.equal(byName.test_dir_source, "project-root");
+    assert.deepEqual(byName.test_dir_candidates, [
+      { path: "e2e", frameworks: [], evidence: "folder name", instruction_file: false },
+      { path: "packages/api/tests", frameworks: [], evidence: "folder name", instruction_file: false },
+    ]);
+
+    bare.write("src/index.js", "");
+    const none = await runDoctor({ env: bare.env });
+    assert.equal(none.test_dir_source, "project-root");
+    assert.deepEqual(none.test_dir_candidates, []);
+    assert.deepEqual(none.frameworks, []);
+    assert.match(byId(none)["playwright-config"].detail, /no test folder was found/);
+  } finally {
+    selenium.cleanup();
+    named.cleanup();
+    bare.cleanup();
   }
 });

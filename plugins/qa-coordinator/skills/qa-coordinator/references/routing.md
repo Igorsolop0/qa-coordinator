@@ -1,4 +1,4 @@
-# Model routing for QA lanes (v0.2.0)
+# Model routing for QA lanes (v0.4.3)
 
 `qa-coordinator` separates **who writes** from **who reviews** and **who reads for blind spots**.
 The MCP server's `route_qa_task` picks ready profiles by model family, from what
@@ -8,16 +8,16 @@ The MCP server's `route_qa_task` picks ready profiles by model family, from what
 
 | Lane | Use it for | Skill |
 |---|---|---|
-| `shift-left` | a test plan, before or after implementation | `qa-skills:qa-shift-left` |
-| `test-gen` | writing API or browser tests | `qa-skills:api-contract-writer` or `qa-skills:e2e-writer` |
-| `api-contract-review` | reviewing API contract tests | `qa-skills:api-contract-reviewer` |
-| `e2e-review` | reviewing browser tests | `qa-skills:pw-test-review` |
-| `failure-triage` | a red run | `qa-skills:pw-failure-triage` |
+| `shift-left` | a test plan, before or after implementation | `qa-coordinator:qa-shift-left` |
+| `test-gen` | writing API or browser tests | `qa-coordinator:api-contract-writer` or `qa-coordinator:e2e-writer` |
+| `api-contract-review` | reviewing API contract tests | `qa-coordinator:api-contract-reviewer` |
+| `e2e-review` | reviewing browser tests | `qa-coordinator:pw-test-review` |
+| `failure-triage` | a red run | `qa-coordinator:pw-failure-triage` |
 | `bias-audit` | a blind read only | none |
 
 `route_qa_task` also accepts the older lane names `test-plan`, `api-tests`, `e2e-tests`,
 `test-review`, `bias-check` and `red-run`. Its `skill` field names the skill without the
-`qa-skills:` prefix.
+`qa-coordinator:` prefix.
 
 The order in which the server tries candidates for author, reviewer and bias reader lives in the
 server, and `route_qa_task` applies it at run time to the profiles that are ready. Read the
@@ -27,7 +27,7 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
 ## Rules
 
 - **Independence:** never let the author's model review its own output. Pass `author_profile` to
-  `route_qa_task`; when a `qa-skills:*` writer runs in the coordinator's session or subagent, that is
+  `route_qa_task`; when a `qa-coordinator:*` writer runs in the coordinator's session or subagent, that is
   the coordinator's own profile.
 - **Family, not just profile name:** routing compares `family`, the vendor of the model that
   answers (`openai`, `anthropic`, `google`, `deepseek`, `zhipu`, `xai`, `meta`, `alibaba`,
@@ -52,14 +52,18 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
     but sends elsewhere (for example `OLLAMA_BASE_URL` on another host) reports a configuration
     error and is not used.
 - **`allowed_families`:** the project lists, in `qa-coordinator.project.json`, the model families
-  that may receive its code. A profile of any other family is reported `ready: false` with the
+  that may receive its code. `"policy_mode": "unrestricted"` (or `allowed_families: ["*"]`) allows
+  any connected model, including one connected later. A profile of any other family is reported `ready: false` with the
   reason `family "<x>" is not allowed by qa-coordinator.project.json`, `ask_*` refuses it, and
   routing never recommends it. A gateway's `operator` sees the code too (`agy`: `google`,
   `openrouter`: `openrouter`; `opencode` has none, it calls the providers directly), so a gateway is
   allowed only when its operator and its model family are both listed; otherwise the reason names
   `gateway operator "<x>"`. Independence in routing uses the model family only. Do not reach a
-  refused family another way. Without the key the server does not restrict families, and
-  `project_doctor` reports `model-policy` as missing, so a run does not start.
+  refused family another way. A provider the user added whose model belongs to another vendor
+  carries its own name as operator in the same way. `"*"` in the list allows every connected
+  model, and `[]` allows none. Without the key the
+  server refuses every `ask_*` call: `project_doctor` returns `review.state: "needs-consent"` with
+  the one question to ask the user, and work that stays in the session goes on meanwhile.
 - **Dual-reviewer rule:** work is sensitive when `description` contains one of the built-in generic
   money, auth or privacy words, or one of the project's `sensitive_terms` (whole words, case
   ignored). `sensitive: true` or `sensitive: false` overrides the match. For sensitive work
