@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { unverifiedCitations } from "../mcp/attachments.mjs";
+import { redactSecrets, secretLine } from "../mcp/providers.mjs";
 
 const serverPath = fileURLToPath(new URL("../mcp/server.mjs", import.meta.url));
 
@@ -102,7 +103,7 @@ test("ask_model refuses secrets, escapes, non-files and oversized prompts before
     ["harmless.txt", /secret or key file/],
     ["server.pem", /secret or key file/],
     ["fixtures/.auth/user.json", /secret or key file/],
-    ["notes.txt", /holds a private key/],
+    ["notes.txt", /key, token or password on line 1/],
     ["escape.txt", /outside the allowed/],
     ["../outside/data.txt", /outside the allowed/],
     ["hard.txt", /hard link/],
@@ -126,23 +127,85 @@ test("ask_model judges secret-like names by the file type and every file by its 
     mkdirSync(dirname(join(project, name)), { recursive: true });
     writeFileSync(join(project, name), text);
   };
-  const byName = [".dev.vars", "prod.tfvars", ".htpasswd", "auth.json", "kubeconfig", ".env.bak", "server.pem.old", "api_token.txt", "client-secret.json", "config/env.yaml", "secrets/prod.yaml", "credentials.json.bak"];
+  const byName = [
+    ".dev.vars", "prod.tfvars", ".htpasswd", "auth.json", "kubeconfig", ".env.bak", "server.pem.old", "api_token.txt", "client-secret.json", "config/env.yaml", "secrets/prod.yaml", "credentials.json.bak",
+    "passwords.txt", "apikey.txt", "api-keys.json", "prodSecrets.json", "mysecrets.yaml", "cookies.json", ".pgpass", ".docker/config.json", "terraform.tfstate", ".config/gh/hosts.yml", "auth.json.txt", "keys.json.save", ".npmrc.save", "auth/user.json", "login.har",
+    "keys.json.a.b", ".npmrc.x.y", ".my.cnf", ".s3cfg", "_netrc", "service-account.json",
+  ];
   for (const name of byName) {
     write(name, "plain\n");
     assert.match((await ask({ prompt: "review", files: [name] })).error, /secret or key file/, name);
   }
-  const byContent = { "a.ts": "const k = 'sk-abcdefgh12345678';\n", "b.txt": "Authorization: Bearer abcdefgh12345678\n", "tokens.ts": "export const t = 'ghp-abcdefgh12345678';\n" };
-  for (const [name, text] of Object.entries(byContent)) {
-    write(name, text);
-    assert.match((await ask({ prompt: "review", files: [name] })).error, /looks like a key or token/, name);
+  // Assembled here, so that no scanner reads this file as holding keys.
+  const made = (...parts) => parts.join("");
+  const byContent = [
+    `const k = '${made("sk", "-abcdefgh12345678")}';`,
+    `Authorization: Bearer ${made("abcdefgh", "12345678")}`,
+    `export const t = '${made("ghp", "_abcdefghijklmnopqrstuvwxyz0123456789")}';`,
+    made("github", "_pat_11ABCDEFG0abcdefghijklmn_opqrstuvwxyz"),
+    made("sk", "_live_abcdefghijklmnop1234"),
+    made("AKIA", "IOSFODNN7EXAMPLE"),
+    made("AIza", "SyA-abcdefghijklmnopqrstuvwxyz01234"),
+    made("xoxb", "-1234567890-abcdefghij"),
+    made("eyJhbGciOiJIUzI1NiJ9", ".eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".abcdefghijklmnop"),
+    made("npm", "_abcdefghijklmnopqrstuvwxyz0123456789"),
+    made("DB_PASSWORD", "=hunter2hunter2"),
+    made("postgres://user", ":pass@localhost/db"),
+    `Authorization: Basic ${made("dXNlcjpwYXNz", "d29yZDEyMw==")}`,
+    made("-----BEGIN PGP PRIVATE", " KEY BLOCK-----"),
+    `apiKey: "${made("abcdef", "1234567890")}",`,
+    `const apiKey: string = "${made("abcdef", "1234567890")}";`,
+    `"password": "${made("Hunt", "er2!")}"`,
+    made("password: hunter2", "hunter2"),
+    made("aws_secret_access_key=wJalrXUtnFEMI", "K7MDENGbPxRfiCYEXAMPLEKEY"),
+    made("DB_PASS=Hunter2!", "hunter2@x"),
+    made("redis://:hunter2", "hunter2@cache:6379"),
+    made("SG.abcdefghijklmnop", "qrstuv.abcdefghijklmnopqrstuvwxyz0123456789"),
+    made("hf", "_abcdefghijklmnopqrstuvwxyz01234567"),
+  ];
+  for (const [index, text] of byContent.entries()) {
+    const name = `src/case-${index}.ts`;
+    write(name, `// first line\n${text}\n`);
+    assert.match((await ask({ prompt: "review", files: [name] })).error, /looks like a key, token or password on line 2/, text.slice(0, 12));
   }
   assert.equal(sent(), null);
 
   write("tokens.ts", "export const spacing = { small: 4 };\n");
   write("environment/tokens.css", ":root { --gap: 4px; }\n");
-  const clean = await ask({ prompt: "review", files: ["tokens.ts", "environment/tokens.css"] });
+  write("tests/auth/login.spec.ts", [
+    "const passwordField = \"input[name=password]\";",
+    "await signIn({ password: user.password, token: await getToken() });",
+    "const env = { API_KEY: process.env.API_KEY };",
+    "await page.goto(\"http://localhost:3000/login\");",
+    "",
+  ].join("\n"));
+  const clean = await ask({ prompt: "review", files: ["tokens.ts", "environment/tokens.css", "tests/auth/login.spec.ts"] });
   assert.equal(clean.error, undefined);
 }));
+
+test("a look-alike spelling of a secret file name and an oversized inline prompt are refused", () => box(async ({ project, ask, sent }) => {
+  writeFileSync(join(project, "token.txt"), "plain\n");
+  // U+212A (Kelvin sign) folds to "k": a case-insensitive volume opens token.txt, another has no such file.
+  assert.match((await ask({ prompt: "review", files: ["to\u212Aen.txt"] })).error, /secret or key file|does not exist/);
+  assert.match((await ask({ prompt: "x".repeat(401 * 1024) })).error, /prompt and system are over 409600 bytes/);
+  assert.match((await ask({ prompt: "x".repeat(300 * 1024), system: "y".repeat(200 * 1024) })).error, /over 409600 bytes/);
+  const pasted = ["ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"].join("");
+  assert.match((await ask({ prompt: `review\n${pasted}` })).error, /prompt holds what looks like a key, token or password on line 2/);
+  assert.match((await ask({ prompt: "review", system: pasted })).error, /system holds what looks like/);
+  assert.equal(sent(), null);
+}));
+
+test("the secret check reads a 400 KB line in well under a second", () => {
+  const env = { HOME: "/nonexistent", KEYBOARD_LAYOUT: "english-us" };
+  assert.equal(secretLine("layout english-us, see KEYCLOAK_URL", env), 0);
+  for (const unit of ["a.", "a-", "TOKEN", "api-key", "secret-", "eyJaaaaaaaa-", "token", "pass", "token='", "x://a:", "SG.", "Basic ", "password: "]) {
+    const line = unit.repeat(Math.ceil((400 * 1024) / unit.length));
+    const started = performance.now();
+    secretLine(line, env);
+    redactSecrets(line, env);
+    assert.ok(performance.now() - started < 1000, `${JSON.stringify(unit)} took ${Math.round(performance.now() - started)} ms`);
+  }
+});
 
 test("allowed_families is checked before any file is read", () => box(async ({ ask, sent, policy }) => {
   policy(["google"]);

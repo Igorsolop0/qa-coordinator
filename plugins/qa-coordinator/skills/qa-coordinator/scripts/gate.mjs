@@ -14,7 +14,7 @@
 // project passing 3 times. Dependency (setup) projects run once: Playwright does not repeat them.
 // Exit codes: 0 green and every mutation failed the test, 1 otherwise, 3 restore failed, 64 usage.
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -52,6 +52,10 @@ if (!options.test?.trim()) usage("missing --test");
 if (/["']/.test(options.test)) usage("--test is split on whitespace without a shell, so it takes no quotes; name the spec file, or a tag or project without spaces");
 if (!Array.isArray(mutations) || mutations.some((m) => MUTATION_KEYS.some((key) => m?.[key] === undefined))) {
   usage(`--mutations must be a JSON array of objects with ${MUTATION_KEYS.join(", ")}`);
+}
+// mutate.mjs answers in lines, and a value with a line break could write one of them.
+if (mutations.some((m) => MUTATION_KEYS.some((key) => /[\r\n\u2028\u2029]/.test(String(m[key]))))) {
+  usage("every value in --mutations must be a single line");
 }
 const extraEnv = {};
 for (const pair of options.env) {
@@ -103,8 +107,17 @@ if (command === "npm" && !testArgs.includes("--")) testArgs.push("--");
 const flags = ["--retries=0", "--repeat-each=3", "--reporter=list,json", `--output=test-results/${runId}`];
 // Outside test-results, which Playwright empties. The folder ignores itself in git.
 const reportDir = join(".qa-mutate", runId);
-mkdirSync(reportDir, { recursive: true });
-writeFileSync(join(".qa-mutate", ".gitignore"), "*\n");
+// A repository can ship .qa-mutate as a link, to make this script write elsewhere.
+const workDir = lstatSync(".qa-mutate", { throwIfNoEntry: false });
+if (!workDir) mkdirSync(".qa-mutate");
+else if (!workDir.isDirectory()) usage(".qa-mutate must be a real folder, not a link or a file; remove it");
+mkdirSync(reportDir);
+try {
+  // wx never follows a link, dangling or not.
+  writeFileSync(join(".qa-mutate", ".gitignore"), "*\n", { flag: "wx" });
+} catch (err) {
+  if (err.code !== "EEXIST") throw err;
+}
 const reportFile = resolve(reportDir, "repeat.json");
 
 const started = Date.now();
@@ -166,13 +179,17 @@ for (const [index, mutation] of green ? mutations.entries() : []) {
   ];
   const { status, output } = await run(process.execPath, [MUTATE, ...args]);
   if (status === 3) {
-    console.log(restoreLines(output).join("\n") || "RESTORE-FAILED: restore the mutated file by hand");
-    process.exit(3);
+    // The block is still printed and saved, so that no earlier PASS stays as the evidence.
+    restoreFailed = true;
+    lines.push("", `Mutation ${index + 1}: ${mutation.file}:${mutation.line} (test ${mutation.grep}) -> restore failed`);
+    lines.push(...restoreLines(output), "  RESTORE-FAILED: restore the file by hand before anything else runs");
+    break;
   }
   stopIfInterrupted();
   ran += 1;
   const restored = /^RESTORED/m.test(output);
-  const result = /^RESULT: (\w+)/m.exec(output)?.[1];
+  // Only a run that ended with a result counts: a refused or no-op run (exit 2) proves nothing.
+  const result = status === 0 ? /^RESULT: (\w+)/m.exec(output)?.[1] : undefined;
   const verdict = restored && result === "FAILED" ? "failed" : restored && result === "PASSED" ? "survived" : "unproven";
   tally[verdict] += 1;
   lines.push("", `Mutation ${index + 1}: ${mutation.file}:${mutation.line} (test ${mutation.grep}) -> ${verdict}`);

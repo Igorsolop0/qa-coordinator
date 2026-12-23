@@ -906,21 +906,73 @@ function scrubbedEnv(env, backend) {
   return out;
 }
 
+// Tokens that vendors mark with a prefix, and signed tokens. Global: redactSecrets replaces each one.
+// Every pattern here and below reads a long line in linear time: bounded repeats, and no start
+// inside a run of the characters it repeats.
+const TOKEN_SHAPES = [
+  /\b(sk|rk|xai)-[A-Za-z0-9_\-]{8,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\b[sr]k_(live|test)_[A-Za-z0-9]{16,}\b/g,
+  /\bwhsec_[A-Za-z0-9]{24,}\b/g,
+  /\bhf_[A-Za-z0-9]{30,}\b/g,
+  /\b(AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\bAIza[0-9A-Za-z_\-]{35}\b/g,
+  /\bxox[abeprs]-[A-Za-z0-9\-]{10,}/g,
+  /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\bglpat-[A-Za-z0-9_\-]{20,}/g,
+  /\bAccountKey=[A-Za-z0-9+\/]{40,}={0,2}/g,
+  /(?<![A-Za-z0-9_\-.])SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}/g,
+  /(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}/g,
+];
+// Not global: only tested, one line at a time.
+const SECRET_NAME_IN_CODE = "(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)";
+// A value with a digit and a letter, which a key has and a selector such as "input[name=password]" has not.
+const MIXED = (charset) => `(?=${charset}{0,200}\\d)(?=${charset}{0,200}[A-Za-z])`;
+const BARE_VALUE = "[^\\s.,;(){}$\"'`<>\\[\\]]{8,}\\s*$";
+const CREDENTIAL_SHAPES = [
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY( BLOCK)?-----/,
+  // user:password@ in a URL, also with no user.
+  /\b[a-z][a-z0-9+.\-]{0,30}:\/\/[^\s\/:@]{0,200}:[^\s\/@]{3,200}@/i,
+  /\bBasic\s{1,8}[A-Za-z0-9+\/]{16,}={0,2}/,
+  // A quoted literal assigned to a secret-like name: password: "...", apiKey: string = '...'.
+  new RegExp(`${SECRET_NAME_IN_CODE}[\\w-]{0,40}["']?(?:\\s{0,4}:\\s{0,4}[\\w<>|\\[\\]]{1,30})?\\s{0,8}[:=]\\s{0,8}["'\`]${MIXED("[^\"'`]")}[^"'\`\\s\${}]{8,}["'\`]`, "i"),
+  // A bare value on a line that starts with a secret-like key: YAML, .properties, ini.
+  new RegExp(`^\\s*(?:export\\s{1,4})?[\\w.-]{0,60}${SECRET_NAME_IN_CODE}[\\w.-]{0,60}\\s{0,8}[=:]\\s{0,8}${MIXED("\\S")}${BARE_VALUE}`, "i"),
+  // The same for an env-style name, whatever the value holds: DB_PASSWORD=changeme.
+  new RegExp(`^\\s*(?:export\\s{1,4})?[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|PASS|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[A-Z0-9_]{0,60}\\s{0,8}[=:]\\s{0,8}${BARE_VALUE}`),
+];
+// An environment variable that holds a secret: the word ends a part of the name, so KEYCLOAK_URL
+// and KEYBOARD_LAYOUT are not secrets and NPM_AUTHTOKEN is.
+const SECRET_ENV_NAME = /(KEYS?|TOKENS?|SECRETS?|PASSWORDS?|PASSWD|CREDENTIALS?)(_|$)/i;
+
 export function redactSecrets(text, env = process.env) {
   let out = String(text || "");
   const secrets = [];
   for (const [key, value] of Object.entries(env || {})) {
     if (!value || String(value).length < 8) continue;
-    if (/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(key)) secrets.push(String(value));
+    if (SECRET_ENV_NAME.test(key)) secrets.push(String(value));
   }
   for (const value of Object.values(readStoredKeys(env).keys)) {
     if (value.length >= 8) secrets.push(value);
   }
   secrets.sort((a, b) => b.length - a.length);
   for (const secret of secrets) out = out.split(secret).join("[redacted]");
-  out = out.replace(/\b(sk|rk|xai|ghp|github_pat)-[A-Za-z0-9_\-]{8,}\b/g, "[redacted]");
+  for (const pattern of TOKEN_SHAPES) out = out.replace(pattern, "[redacted]");
   out = out.replace(/\bBearer\s+[A-Za-z0-9._\-+=\/]{8,}/gi, "Bearer [redacted]");
   return out;
+}
+
+// The line (from 1) of the first thing in a text that looks like a key, token or password, or 0.
+// Stricter than redactSecrets: it decides whether a file may leave the machine, so it also reads
+// credentials in URLs and literal values assigned to a secret-like name.
+export function secretLine(text, env = process.env) {
+  const rows = String(text || "").split("\n");
+  const redacted = redactSecrets(rows.join("\n"), env).split("\n");
+  for (const [index, row] of rows.entries()) {
+    if (redacted[index] !== row || CREDENTIAL_SHAPES.some((pattern) => pattern.test(row))) return index + 1;
+  }
+  return 0;
 }
 
 // SIGTERM now, SIGKILL after a grace period, and the pipes closed at once so that a grandchild

@@ -15,7 +15,7 @@
  * `--old`. `--cmd` is the project's Playwright command; `--env` turns reporting off for the run
  * (for example `--env REPORTER_TOKEN=` with the variable your reporter reads).
  *
- * Before mutating, the original bytes are saved to `.qa-mutate/mut-<id>/original.<name>` and the
+ * Before mutating, the original bytes are saved to `.qa-mutate/mut-<id>/original.<name>.bak` and the
  * mutated bytes to `mutated.<name>.bak` next to it, so a hard-killed run can be restored safely by hand.
  * The file is restored in a `finally` block and on SIGINT/SIGTERM/SIGHUP, and only when it still
  * holds the mutated bytes, so a concurrent edit is never overwritten. Never git checkout.
@@ -27,7 +27,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -101,6 +101,11 @@ for (const pair of a.env) {
 }
 if (!Number.isInteger(lineNumber) || lineNumber < 1) usage("--line must be a positive integer");
 if (oldText === "") usage("--old must not be empty");
+if (oldText === newText) usage("--new must differ from --old");
+// One line in, one line out: the output of this script is read line by line.
+for (const key of ["file", "spec", "old", "new", "grep"]) {
+  if (/[\r\n\u2028\u2029]/.test(a[key])) usage(`--${key} must be a single line`);
+}
 if (!existsSync(filePath)) usage(`--file not found: ${filePath}`);
 // Reads and writes follow symlinks, so the guards must hold for the real path, not only the argument.
 const targetPath = relative(process.cwd(), realpathSync(filePath));
@@ -134,8 +139,20 @@ for (const [signal, code] of [
   });
 }
 
-mkdirSync(lockDir, { recursive: true });
-if (!existsSync(join(WORK_DIR, ".gitignore"))) writeFileSync(join(WORK_DIR, ".gitignore"), "*\n");
+// A repository can ship .qa-mutate or its parts as links, to make this script write elsewhere.
+function ownFolder(path) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) mkdirSync(path);
+  else if (!info.isDirectory()) usage(`${path} must be a real folder, not a link or a file; remove it`);
+}
+ownFolder(WORK_DIR);
+ownFolder(lockDir);
+try {
+  // wx never follows a link, dangling or not.
+  writeFileSync(join(WORK_DIR, ".gitignore"), "*\n", { flag: "wx" });
+} catch (error) {
+  if (error.code !== "EEXIST") throw error;
+}
 let lockHeld = false;
 try {
   writeFileSync(lockFile, `${targetPath}\n${runDir}\npid ${process.pid}\n`, { flag: "wx" });
@@ -204,8 +221,9 @@ if (target === undefined || first === -1 || target.indexOf(oldText, first + 1) !
 // Slice, not String.replace: `$&`, `$$` and friends in --new must stay literal.
 lines[lineNumber - 1] = target.slice(0, first) + newText + target.slice(first + oldText.length);
 const mutated = Buffer.from(lines.join("\n"), "utf8");
-console.log(`BEFORE ${lineNumber}: ${target.trim()}`);
-console.log(`AFTER  ${lineNumber}: ${lines[lineNumber - 1].trim()}`);
+const oneLine = (text) => text.trim().replace(/[\r\u2028\u2029]/g, " ");
+console.log(`BEFORE ${lineNumber}: ${oneLine(target)}`);
+console.log(`AFTER  ${lineNumber}: ${oneLine(lines[lineNumber - 1])}`);
 
 writeFileSync(backupFile, original);
 writeFileSync(mutatedFile, mutated);

@@ -260,12 +260,9 @@ async function handleAsk(profile, args) {
   // Checked here as well as in askProfile, so that a refused call uses no budget.
   const { config } = loadConfig();
   if (!config.policy.allowed_families) throw new Error(consentMissing(process.env));
-  let sent = { prompt: args.prompt, attached: [] };
-  if (hasPromptPath || args.files?.length) {
-    // The policy comes first: a refused profile reads no file.
-    permittedProfile(profile, { model: args.model });
-    sent = assemblePrompt({ prompt: args.prompt, promptPath: args.prompt_path, files: args.files }, { base: cwd });
-  }
+  // The policy comes first: a refused profile reads no file.
+  if (hasPromptPath || args.files?.length) permittedProfile(profile, { model: args.model });
+  const sent = assemblePrompt({ prompt: args.prompt, promptPath: args.prompt_path, files: args.files, system: args.system }, { base: cwd });
   const runId = runKey(args);
   const { perRun, perProcess } = callLimits();
   if (processCalls >= perProcess) {

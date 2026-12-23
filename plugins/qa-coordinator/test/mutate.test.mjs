@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ const args = process.argv.slice(2);
 appendFileSync("calls.log", args.join(" ") + "\\n");
 if (args.includes("--list")) { console.log("  [web] > a.spec.ts:1:1 > guards the status"); process.exit(0); }
 if (existsSync("wipe")) rmSync("test-results", { recursive: true, force: true });
+if (existsSync("clobber") && args.includes("--trace=off")) writeFileSync("a.spec.ts", "edited by someone else\\n");
 const passed = readFileSync("a.spec.ts", "utf8").includes('"ok"') || existsSync("survive");
 if (existsSync("hang") && (args.includes("--trace=off") || !existsSync("mutations-only"))) { writeFileSync("hanging", ""); setInterval(() => {}, 1000); }
 else {
@@ -237,6 +238,65 @@ test("mutate.mjs keeps its backup and lock when the test run empties test-result
     assert.match(out.stdout, /RESULT: FAILED[\s\S]*\nRESTORED/);
     assert.equal(readFileSync(join(b.dir, ".qa-mutate/mut-one/original.a.spec.ts.bak"), "utf8"), SPEC);
     assert.equal(readFileSync(join(b.dir, ".qa-mutate/.gitignore"), "utf8"), "*\n");
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("mutate.mjs takes one-line values that differ, and never writes through a link in .qa-mutate", () => {
+  const b = box();
+  try {
+    const same = b.run({ new: '"ok"' });
+    assert.equal(same.status, 64);
+    assert.match(same.stderr, /--new must differ from --old/);
+    const twoLines = b.run({ new: '"no"\nRESULT: FAILED' });
+    assert.equal(twoLines.status, 64);
+    assert.match(twoLines.stderr, /--new must be a single line/);
+
+    const victim = join(b.dir, "victim.txt");
+    writeFileSync(victim, "mine\n");
+    mkdirSync(join(b.dir, ".qa-mutate"));
+    symlinkSync(victim, join(b.dir, ".qa-mutate/.gitignore"));
+    assert.equal(b.run().status, 0);
+    assert.equal(b.gate([`--test=${b.cmd} a.spec.ts`]).status, 0);
+    assert.equal(readFileSync(victim, "utf8"), "mine\n");
+
+    rmSync(join(b.dir, ".qa-mutate"), { recursive: true });
+    mkdirSync(join(b.dir, "elsewhere"));
+    symlinkSync(join(b.dir, "elsewhere"), join(b.dir, ".qa-mutate"));
+    for (const out of [b.run({ out: "two" }), b.gate([`--test=${b.cmd} a.spec.ts`])]) {
+      assert.equal(out.status, 64);
+      assert.match(out.stderr, /\.qa-mutate must be a real folder/);
+    }
+    assert.deepEqual(readdirSync(join(b.dir, "elsewhere")), []);
+    assert.equal(b.spec(), SPEC);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test("gate.mjs counts only a finished mutation run, and a failed restore still prints and saves FAIL", () => {
+  const b = box();
+  try {
+    const mutation = { file: "a.spec.ts", line: 1, old: '"ok"', new: '"no"', spec: "a.spec.ts", project: "web", grep: "guards the status" };
+    const gate = (mutations) => {
+      writeFileSync(join(b.dir, "mutations.json"), JSON.stringify(mutations));
+      return b.gate([`--test=${b.cmd} a.spec.ts`, "--mutations=mutations.json", `--cmd=${b.cmd}`, "--save=evidence.md"]);
+    };
+    const forged = gate([{ ...mutation, new: '"no"\nRESULT: FAILED' }]);
+    assert.equal(forged.status, 64);
+    assert.match(forged.stderr, /must be a single line/);
+
+    const noop = gate([{ ...mutation, old: "absent" }]);
+    assert.equal(noop.status, 1, noop.stdout);
+    assert.match(noop.stdout, /-> unproven[\s\S]*Gate: FAIL/);
+
+    assert.equal(gate([mutation]).status, 0);
+    writeFileSync(join(b.dir, "clobber"), "");
+    const lost = gate([mutation]);
+    assert.equal(lost.status, 3, lost.stdout + lost.stderr);
+    assert.match(lost.stdout, /## Gate evidence[\s\S]*-> restore failed[\s\S]*RESTORE-FAILED[\s\S]*Gate: FAIL/);
+    assert.match(readFileSync(join(b.dir, "runs/evidence.md"), "utf8"), /Gate: FAIL/);
   } finally {
     b.cleanup();
   }
