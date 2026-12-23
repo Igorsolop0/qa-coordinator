@@ -27,7 +27,7 @@ const CHECK_IDS = [
   "playwright-config",
   "env-example",
   "api-spec",
-  "qa-skills",
+  "bundled-skills",
   "dual-review",
 ];
 
@@ -50,7 +50,7 @@ One behaviour per test.
 ## Skills
 | Task | Skill |
 |---|---|
-| API tests | qa-skills:api-contract-writer |
+| API tests | qa-coordinator:api-contract-writer |
 
 ## Boundaries
 Never edit application code.
@@ -109,13 +109,7 @@ process.exit(2);
     return target;
   };
 
-  const installPlugins = (content) => {
-    const target = join(home, ".claude", "plugins", "installed_plugins.json");
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, typeof content === "string" ? content : JSON.stringify(content));
-  };
-
-  return { root, home, project, bin, cli, failCli, configPath, env, write, installPlugins, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, home, project, bin, cli, failCli, configPath, env, write, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 function writeCompleteProject(box) {
@@ -123,7 +117,6 @@ function writeCompleteProject(box) {
   box.write("qa/AGENTS.md", COMPLETE_AGENTS);
   box.write("qa/playwright.config.ts", "export default {};\n");
   box.write("qa/.env.example", "BASE_URL=\n");
-  box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
 }
 
 function byId(report) {
@@ -197,7 +190,7 @@ test("doctor on an empty project blocks nothing and names every gap with a fix",
     const checks = byId(report);
     assert.equal(checks["ready-profile"].status, "ok");
     assert.equal(checks["dual-review"].status, "missing");
-    assert.equal(checks["qa-skills"].status, "ok");
+    assert.equal(checks["bundled-skills"].status, "ok");
     for (const check of report.checks) {
       assert.ok(["required", "recommended"].includes(check.severity), check.id);
       assert.ok(["ok", "missing", "unknown"].includes(check.status), check.id);
@@ -569,8 +562,8 @@ test("bundled skills, dual-review, ready-profile and a broken project file", asy
   try {
     writeFileSync(box.configPath, JSON.stringify({ replace_defaults: true, profiles: { gpt: cliProfile("gpt", "openai", box.cli) } }));
     let checks = byId(await runDoctor({ env: box.env }));
-    assert.equal(checks["qa-skills"].status, "ok");
-    assert.match(checks["qa-skills"].detail, /7 QA skills/);
+    assert.equal(checks["bundled-skills"].status, "ok");
+    assert.match(checks["bundled-skills"].detail, /7 QA skills/);
     assert.equal(checks["dual-review"].status, "missing");
     assert.equal(checks["ready-profile"].status, "ok");
 
@@ -606,14 +599,14 @@ test("project_doctor runs through the stdio server", async () => {
     assert.match(tool.description, /before/i);
     assert.equal(tool.inputSchema.properties.test_dir.type, "string");
 
-    const empty = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
+    const empty = await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } });
     assert.equal(empty.result.isError, undefined);
     const emptyReport = JSON.parse(empty.result.content[0].text);
     assert.equal(emptyReport.ok, true);
     assert.ok(emptyReport.missing_recommended.includes("instructions"));
 
     writeCompleteProject(box);
-    const full = await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} });
+    const full = await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } });
     const fullReport = JSON.parse(full.result.content[0].text);
     assert.equal(fullReport.ok, true, full.result.content[0].text);
     assert.equal(fullReport.test_dir, join(box.project, "qa"));
@@ -637,7 +630,6 @@ test("instruction and project files that link outside the project root do not co
     writeFileSync(outsidePolicy, JSON.stringify({ allowed_families: ["openai"], sensitive_terms: [] }));
     symlinkSync(outsidePolicy, join(box.project, "qa-coordinator.project.json"));
     box.write("playwright.config.ts", "export default {};\n");
-    box.installPlugins({ version: 2, plugins: { "qa-skills@team-tools": [{ scope: "user" }] } });
 
     const report = await runDoctor({ env: box.env });
     const checks = byId(report);
@@ -854,7 +846,7 @@ test("dual-review is ok only when two reviewer families remain for any author, a
   }
 });
 
-test("project_doctor and coordinator_status return the run directory", async () => {
+test("project_doctor returns the run directory", async () => {
   const box = sandbox();
   try {
     const env = { ...box.env, QA_COORDINATOR_RUN_DIR: "~/custom-runs" };
@@ -862,20 +854,17 @@ test("project_doctor and coordinator_status return the run directory", async () 
     assert.equal((await runDoctor({ env: box.env })).run_dir, join(box.root, "runs"));
     await withProcessEnv(env, async () => {
       assert.equal((await callTool("project_doctor", {})).run_dir, join(box.home, "custom-runs"));
-      assert.equal((await callTool("coordinator_status", {})).run_dir, join(box.home, "custom-runs"));
     });
     const { HOME, QA_COORDINATOR_RUN_DIR, ...rest } = box.env;
     await withProcessEnv({ ...rest, HOME: box.home }, async () => {
       delete process.env.QA_COORDINATOR_RUN_DIR;
-      assert.equal((await callTool("coordinator_status", {})).run_dir, join(box.home, ".qa-coordinator-runs"));
+      assert.equal((await callTool("project_doctor", {})).run_dir, join(box.home, ".qa-coordinator-runs"));
     });
 
     const mcp = spawnServer(box.env);
     try {
       const list = (await mcp.rpc("tools/list")).result.tools;
-      for (const name of ["project_doctor", "coordinator_status"]) {
-        assert.match(list.find((t) => t.name === name).description, /run_dir/, name);
-      }
+      assert.match(list.find((t) => t.name === "project_doctor").description, /run_dir/);
     } finally {
       mcp.close();
     }
@@ -1032,5 +1021,25 @@ test("with no framework config the doctor falls back to manifests, then to folde
     selenium.cleanup();
     named.cleanup();
     bare.cleanup();
+  }
+});
+
+test("project_doctor answers briefly by default: non-ok checks, one line per ready profile", async () => {
+  const seed = sandbox();
+  const box = sandbox({ gpt: cliProfile("gpt", "openai", seed.cli), gemini: cliProfile("gemini", "google", seed.cli) });
+  try {
+    await withProcessEnv(box.env, async () => {
+      const brief = await callTool("project_doctor", {});
+      const full = await callTool("project_doctor", { verbose: true });
+      assert.deepEqual(brief.ready_profiles, ["gpt (openai)", "gemini (google)"]);
+      assert.equal(brief.connections, undefined);
+      assert.deepEqual(brief.checks.map((line) => line.split(/[ :]/)[0]), full.checks.filter((c) => c.status !== "ok").map((c) => c.id));
+      assert.deepEqual(brief.review, Object.fromEntries(Object.entries(full.review).filter(([, value]) => value !== null)), "the consent question is kept whole");
+      assert.equal(brief.run_dir, full.run_dir);
+      assert.ok(JSON.stringify(brief).length < 2500 && JSON.stringify(brief).length < JSON.stringify(full).length / 2);
+    });
+  } finally {
+    box.cleanup();
+    seed.cleanup();
   }
 });

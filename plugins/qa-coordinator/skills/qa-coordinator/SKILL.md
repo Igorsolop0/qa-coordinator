@@ -27,7 +27,7 @@ allowed-tools:
   - Bash(git rev-parse*)
 ---
 
-# QA Coordinator (v0.4.3)
+# QA Coordinator (v0.5.0)
 
 You get QA done in the repo that is already there. Use its test project, its instruction files and
 its commands. Do not invent a framework, a ledger or a gate of your own.
@@ -58,13 +58,14 @@ A skill the project's instruction file names for the same job comes first.
 Run a writer and its reviewer in separate subagents (Agent or Task tool), so the reviewer does not
 share the writer's context. When those tools are missing, run the skill inline.
 
-The MCP tools are `project_doctor`, `coordinator_status`, `connect_model`, `route_qa_task`,
-`ask_model`, `ask_gpt` and `ask_gemini`. Calls to other models are report-only.
+The MCP tools are `project_doctor`, `connect_model`, `route_qa_task` and `ask_model`. Calls to
+other models are report-only.
 
 ## First run in a project
 
-1. Call `project_doctor`. Missing `Project profile` or `Gate commands` headings do not stop
-   anything: use the test folder and the commands it found. With no test project at all, offer
+1. Call `project_doctor`. It answers briefly; `verbose: true` adds every check with its fix and
+   each connection with its setup step. Missing `Project profile` or `Gate commands` headings do not
+   stop anything: use the test folder and the commands it found. With no test project at all, offer
    `pw-project-bootstrap`.
 2. When `review.state` is `needs-consent`, the project has no model policy yet. Ask once:
    - **Unrestricted** (a personal or open project): any model the user connects, now or later, may
@@ -73,7 +74,7 @@ The MCP tools are `project_doctor`, `coordinator_status`, `connect_model`, `rout
      `"policy_mode": "restricted"` and `"allowed_families"` with exactly those families.
 
    Show the file content and write `qa-coordinator.project.json` in the project root only after
-   the user says yes. Work that stays in this session goes on while you wait; only `ask_*` calls
+   the user says yes. Work that stays in this session goes on while you wait; only `ask_model` calls
    wait for the answer.
 3. Open with three lines at most: the test folder and its framework, who writes and who reviews,
    and what you start now. Then start.
@@ -101,20 +102,52 @@ When the user picks a spec and a level, run the whole chain. The user does not c
   project's conventions and runs the new tests.
 - **Review.** A fresh subagent with `pw-test-review` (E2E) or `api-contract-reviewer` (API).
   Then call `route_qa_task` with the lane and `author_profile: "claude"` (the profile that wrote
-  the tests), and send the diff and the test output to the reviewer it recommends through
-  `ask_model`. When it recommends none, say so in the report. The reviewer sees only the prompt: build it from `${CLAUDE_SKILL_DIR}/templates/review-brief.md`
-  and paste the requirement, the files and the real test output in full. Never ask it to read the
-  repository or run commands: a reviewer CLI denies those tools and answers with nothing.
-- **Fix.** Fix the blocking findings, run the tests again, and report what is covered, the test
-  result, and what each reviewer said.
+  the tests), and send the work to the reviewer it recommends, as § Sending work to another model
+  says. When it recommends none, say so in the report.
+- **Fix.** Fix the blocking findings, run the gate again, and report what is covered, the test
+  result, and what each reviewer said. Prove that a test can fail only with `mutate.mjs`, directly
+  or through `gate.mjs`: never by editing a file with `sed` or by hand and putting it back.
+
+### Sending work to another model
+
+The reviewer sees only what `ask_model` sends. The server reads files itself, so never retype or
+paste file content into a prompt. Use one folder per run inside `run_dir`.
+
+1. **Gate evidence.** Write the mutations, one for each new assertion that carries the intent, as a
+   JSON array of `{file, line, old, new, spec, project, grep}` in the run folder. Then, from the
+   folder that holds `playwright.config.ts`:
+
+   ```bash
+   node "${CLAUDE_PLUGIN_ROOT}/skills/qa-coordinator/scripts/gate.mjs" \
+     --test '<the project Playwright command for the new tests>' --mutations <run folder>/mutations.json \
+     --protect <fixtures dir> --env <REPORTER_TOKEN>= --save <run folder>/gate.md
+   ```
+
+   It runs the tests three times in a row without retries, then each mutation. `--test` takes no
+   quotes. It writes under `.qa-mutate/`, which ignores itself in git. The rules of
+   `pw-test-review` § Mutation check apply: never against production. Run the project's typecheck
+   and lint too, and put their result in the brief.
+2. **Diff.** `git diff HEAD --output=<run folder>/candidate.diff -- <the reviewed paths>`. Name
+   the paths: the server cannot refuse a secret file inside a diff. New untracked files are not in
+   it; attach them as they are.
+3. **Brief.** Write `brief.md` in the run folder from
+   `${CLAUDE_SKILL_DIR}/templates/review-brief.md`: the requirement, the criteria that apply, and
+   the names of the attached files. To attach a reviewer skill's checklist, `cp` it from the plugin
+   into the run folder, because `files` reads only the project and the run folder.
+4. **Send.** `ask_model` with `prompt_path: "<run folder>/brief.md"` and `files`: the spec, the page
+   objects, `candidate.diff`, `gate.md`. Never ask the reviewer to read the repository or run
+   commands: a reviewer CLI denies those tools and answers with nothing.
+5. **Check the answer.** `unverified_citations` lists `path:line` references that match nothing.
+   Only that form is checked: a line named in words is not.
+   Confirm a finding that rests on one in the code yourself, or drop it.
 
 ## Other QA work
 
 Pick the skill from the table. After a writer finishes, still run Review and Fix, unless the user
 asked only for a plan or a triage report. For an analysis that writes nothing, such as a coverage
 list or a test plan, one read by another model with
-`${CLAUDE_SKILL_DIR}/templates/bias-brief.md` is enough. Paste into it what the reader must judge
-(the list and the excerpts of specs and tests it rests on), not paths to read.
+`${CLAUDE_SKILL_DIR}/templates/bias-brief.md` is enough. Save what the reader must judge to the run
+folder, and attach it and the specs and tests it rests on with `files`.
 
 Sensitive work (money, auth, permissions, privacy, or the project's `sensitive_terms`) gets two
 reviewers of different families when `route_qa_task` finds them. When it cannot, say so and ask
@@ -136,11 +169,12 @@ is ready on the next call with no restart.
   another OpenAI-compatible provider pass `name`, `base_url` and `model`, taken from the provider's
   API documentation or from the user.
 - When the result is `open-the-page`, no browser opened: show the address and call
-  `coordinator_status` once the user says the key is saved.
+  `project_doctor` with `verbose: true` once the user says the key is saved.
 - In a restricted project, a new model whose family is not in `allowed_families` is connected but
   not allowed: say so in one line and ask whether to add it.
-- A CLI subscription (Codex, Claude Code, Antigravity, Gemini CLI, OpenCode) is a login the user
-  runs in their own terminal, such as `codex login`.
+- A CLI subscription (Codex, Claude Code, Antigravity, Gemini CLI) is a login the user
+  runs in their own terminal, such as `codex login`. `project_doctor` may remember the old sign-in
+  state for 30 seconds; `ask-model.mjs --check` always probes again.
 - `connect_model` with `forget: true` removes a stored key.
 
 ## Permissions

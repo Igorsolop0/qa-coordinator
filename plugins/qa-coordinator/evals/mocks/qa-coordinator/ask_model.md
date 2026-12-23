@@ -1,7 +1,6 @@
 ---
 expect:
   profile: string
-  prompt: string
 ---
 
 {

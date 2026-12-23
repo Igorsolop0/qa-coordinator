@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// qa-coordinator MCP server v0.4.3 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
-// Tools: project_doctor, coordinator_status, connect_model, route_qa_task, ask_model, ask_gpt, ask_gemini.
-// All ask_* calls are report-only: reviewers return findings and never edit project files.
+// qa-coordinator MCP server v0.5.0 (stdio, newline-delimited JSON-RPC 2.0, zero dependencies).
+// Tools: project_doctor, connect_model, route_qa_task, ask_model.
+// All ask_model calls are report-only: reviewers return findings and never edit project files.
 
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -14,71 +14,64 @@ import {
   confineWorkingDirectory,
   consentMissing,
   loadConfig,
+  permittedProfile,
   projectDirectory,
   resolveRunOutputPath,
   runDirectory,
   status,
   writeRunOutput,
 } from "./providers.mjs";
-import { runDoctor } from "./doctor.mjs";
+import { compactDoctor, runDoctor } from "./doctor.mjs";
+import { assemblePrompt, unverifiedCitations } from "./attachments.mjs";
 import { connectModel } from "./connect.mjs";
 
-const VERSION = "0.4.3";
+const VERSION = "0.5.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
 const LANES = {
   "test-gen": {
     skill: "e2e-writer / api-contract-writer",
-    author_candidates: ["claude", "gpt", "opencode"],
-    review_candidates: ["gpt", "deepseek", "glm", "gemini", "openrouter", "xai", "ollama", "claude", "opencode"],
-    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "xai", "openrouter", "claude", "opencode", "ollama"],
+    author_candidates: ["claude", "gpt"],
+    review_candidates: ["gpt", "deepseek", "glm", "gemini", "openrouter", "xai", "ollama", "claude"],
+    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "xai", "openrouter", "claude", "ollama"],
     summary: "Generate Playwright API or E2E tests with the bundled writer skills, then independently review.",
   },
   "api-contract-review": {
     skill: "api-contract-reviewer",
     author_candidates: ["claude"],
-    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "openrouter", "ollama", "opencode", "claude"],
-    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "claude", "opencode"],
+    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "openrouter", "ollama", "claude"],
+    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "claude"],
     summary: "Independent API contract test review (assertions, boundary checks, mutation proof).",
   },
   "e2e-review": {
     skill: "pw-test-review",
     author_candidates: ["claude"],
-    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "openrouter", "ollama", "opencode", "claude"],
-    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "claude", "opencode"],
+    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "openrouter", "ollama", "claude"],
+    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "claude"],
     summary: "Independent Playwright E2E review + optional visual/screenshot bias check.",
   },
   "bias-audit": {
     skill: "-",
     author_candidates: [],
     review_candidates: [],
-    bias_candidates: ["gemini", "gpt", "deepseek", "glm", "xai", "openrouter", "ollama", "claude", "opencode"],
+    bias_candidates: ["gemini", "gpt", "deepseek", "glm", "xai", "openrouter", "ollama", "claude"],
     summary: "Blind read by a model that did not author or review the work.",
   },
   "failure-triage": {
     skill: "pw-failure-triage",
     author_candidates: ["claude"],
-    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "ollama", "opencode", "claude"],
+    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "ollama", "claude"],
     bias_candidates: ["gemini", "deepseek", "glm", "claude"],
     summary: "Triage red Playwright runs and verify flaky vs product-bug classifications.",
   },
   "shift-left": {
     skill: "qa-shift-left",
     author_candidates: ["claude"],
-    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "openrouter", "ollama", "opencode", "claude"],
-    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "claude", "opencode"],
+    review_candidates: ["gpt", "deepseek", "glm", "gemini", "xai", "openrouter", "ollama", "claude"],
+    bias_candidates: ["gemini", "deepseek", "glm", "gpt", "claude"],
     summary: "Shift-left test plan & requirement ambiguity check before implementation.",
   },
-};
-
-const LEGACY_ALIASES = {
-  "test-plan": "shift-left",
-  "api-tests": "api-contract-review",
-  "e2e-tests": "e2e-review",
-  "test-review": "e2e-review",
-  "bias-check": "bias-audit",
-  "red-run": "failure-triage",
 };
 
 const SENSITIVE = /\b(money|payments?|credits?|balance|prices?|payouts?|log[- ]?ins?|sign[- ]?ins?|auth(?:entication|orization)?|permissions?|privacy|passwords?|wallets?|billing|checkout|withdrawals?|deposits?|refunds?|pii|api[- ]keys?|access[- ]tokens?|auth(?:entication)?[- ]tokens?)\b/i;
@@ -148,21 +141,12 @@ function unknownFamilyReason(name, profile) {
 const tools = [
   {
     name: "project_doctor",
-    description: "Run this first, before route_qa_task or any ask_* call. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_* call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). connections lists every model profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
+    description: "Run this first, before route_qa_task or ask_model. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_model call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). ready_profiles names the connected models the policy does not block; review.state says whether ask_model may call them yet. checks lists only what is not ok. verbose: true returns every check with its fix, and connections with each profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
     inputSchema: {
       type: "object",
       properties: {
         test_dir: { type: "string", description: "Test project folder relative to the project root; overrides test_dir from qa-coordinator.project.json." },
-      },
-    },
-  },
-  {
-    name: "coordinator_status",
-    description: "Inspect configured model profiles and backends: CLI binaries, auth readiness, whether an API key is present and where it comes from (key_source: env or store), the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        run_id: { type: "string", description: "Optional run id whose call budget should be reported." },
+        verbose: { type: "boolean", description: "Return the full report: every check and every connection." },
       },
     },
   },
@@ -191,12 +175,8 @@ const tools = [
       properties: {
         lane: {
           type: "string",
-          enum: [...Object.keys(LANES), ...Object.keys(LEGACY_ALIASES)],
-          description: "QA lane (test-gen, api-contract-review, e2e-review, bias-audit, failure-triage, shift-left; legacy v0.1.0 job names also accepted).",
-        },
-        job: {
-          type: "string",
-          description: "Legacy alias for lane (backwards compatibility with v0.1.0).",
+          enum: Object.keys(LANES),
+          description: "QA lane.",
         },
         description: {
           type: "string",
@@ -211,16 +191,19 @@ const tools = [
           description: "Profile that authored the work; its model family is excluded from review and bias recommendations.",
         },
       },
+      required: ["lane"],
     },
   },
   {
     name: "ask_model",
-    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
+    description: "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Never retype file content into the prompt: put paths in files and the server appends them. Citations in the answer are checked only in the path:line form; those that match nothing come back in unverified_citations. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
     inputSchema: {
       type: "object",
       properties: {
         profile: { type: "string", description: "Profile name from models.json or built-in defaults (e.g. gpt, gemini, deepseek, glm, claude, ollama)." },
-        prompt: { type: "string", description: "Prompt text to send." },
+        prompt: { type: "string", description: "Prompt text to send. Give this or prompt_path." },
+        prompt_path: { type: "string", description: "Instead of prompt: a file inside the project or run directory whose content is the prompt." },
+        files: { type: "array", items: { type: "string" }, description: "Files inside the project or run directory to append to the prompt, each under a header with its path. Relative paths resolve against cwd, else the project root. Secret and key files are refused; the whole prompt is capped at 400 KB." },
         system: { type: "string", description: "Optional system prompt." },
         model: { type: "string", description: "Optional model ID override. A gateway backend runs it and takes its family; a fixed-family backend ignores a model of another family." },
         timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
@@ -229,43 +212,7 @@ const tools = [
         output_path: { type: "string", description: "Optional file path inside QA_COORDINATOR_RUN_DIR (default ~/.qa-coordinator-runs)." },
         run_id: { type: "string", description: "Optional run id: scopes the call budget and marks the call record." },
       },
-      required: ["profile", "prompt"],
-    },
-  },
-  {
-    name: "ask_gpt",
-    description: "Backwards-compatible alias for ask_model with profile='gpt' (Codex CLI subscription -> OpenAI API fallback).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        prompt: { type: "string" },
-        system: { type: "string" },
-        model: { type: "string" },
-        timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
-        cwd: { type: "string" },
-        images: { type: "array", items: { type: "string" } },
-        output_path: { type: "string" },
-        run_id: { type: "string" },
-      },
-      required: ["prompt"],
-    },
-  },
-  {
-    name: "ask_gemini",
-    description: "Backwards-compatible alias for ask_model with profile='gemini' (Antigravity CLI -> Gemini CLI -> Gemini API fallback).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        prompt: { type: "string" },
-        system: { type: "string" },
-        model: { type: "string" },
-        timeout_ms: { type: "number", description: "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000." },
-        cwd: { type: "string" },
-        images: { type: "array", items: { type: "string" } },
-        output_path: { type: "string" },
-        run_id: { type: "string" },
-      },
-      required: ["prompt"],
+      required: ["profile"],
     },
   },
 ];
@@ -301,8 +248,10 @@ function saveOutput(outputPath, text) {
 // The budget is checked and reserved before the first await, so parallel calls cannot pass it,
 // and a failed call gives its slot back.
 async function handleAsk(profile, args) {
-  if (typeof args.prompt !== "string" || !args.prompt.trim()) {
-    throw new Error("prompt is required");
+  const hasPrompt = typeof args.prompt === "string" && args.prompt.trim() !== "";
+  const hasPromptPath = typeof args.prompt_path === "string" && args.prompt_path.trim() !== "";
+  if (hasPrompt === hasPromptPath) {
+    throw new Error("prompt is required: give exactly one of prompt and prompt_path");
   }
   const cwd = args.cwd != null && args.cwd !== "" ? confineWorkingDirectory(args.cwd, process.env) : undefined;
   const outputPath = args.output_path != null && args.output_path !== ""
@@ -311,6 +260,9 @@ async function handleAsk(profile, args) {
   // Checked here as well as in askProfile, so that a refused call uses no budget.
   const { config } = loadConfig();
   if (!config.policy.allowed_families) throw new Error(consentMissing(process.env));
+  // The policy comes first: a refused profile reads no file.
+  if (hasPromptPath || args.files?.length) permittedProfile(profile, { model: args.model });
+  const sent = assemblePrompt({ prompt: args.prompt, promptPath: args.prompt_path, files: args.files, system: args.system }, { base: cwd });
   const runId = runKey(args);
   const { perRun, perProcess } = callLimits();
   if (processCalls >= perProcess) {
@@ -333,11 +285,12 @@ async function handleAsk(profile, args) {
     output_path: outputPath,
     ...outcome,
     system: args.system ?? null,
-    prompt: args.prompt,
+    files: sent.attached.map((file) => file.label),
+    prompt: sent.prompt,
   });
   let r;
   try {
-    r = await askProfile(profile, args.prompt, {
+    r = await askProfile(profile, sent.prompt, {
       system: args.system,
       model: args.model,
       timeoutMs,
@@ -351,7 +304,14 @@ async function handleAsk(profile, args) {
     if (logPath && err instanceof Error) err.message += ` (call record: ${logPath})`;
     throw err;
   }
+  let unverified = [];
+  try {
+    unverified = unverifiedCitations(r.text, { cwd, attached: sent.attached });
+  } catch {
+    // The check is advice about the answer and never costs it.
+  }
   const logged = record({
+    ...(unverified.length ? { unverified_citations: unverified } : {}),
     ok: true,
     backend: r.backend,
     transport: r.transport,
@@ -376,46 +336,28 @@ async function handleAsk(profile, args) {
     saved_to: savedTo,
     ...logged,
     fallback_errors: r.fallback_errors,
+    ...(unverified.length ? { unverified_citations: unverified } : {}),
     text: r.text,
   };
 }
 
 export async function callTool(name, args = {}) {
   if (name === "project_doctor") {
-    return runDoctor({ testDir: args.test_dir });
+    const full = await runDoctor({ testDir: args.test_dir });
+    return args.verbose === true ? full : compactDoctor(full);
   }
 
   if (name === "connect_model") {
     return connectModel(args);
   }
 
-  if (name === "coordinator_status") {
-    const st = await status();
-    const runId = runKey(args);
-    const { perRun, perProcess } = callLimits();
-    return {
-      version: VERSION,
-      ...st,
-      run_dir: runDirectory(process.env),
-      ready_profiles: Object.entries(st.profiles).filter(([, p]) => p.ready).map(([k]) => k),
-      calls_used: callsUsed(runId),
-      max_calls_per_run: perRun,
-      process_calls_used: processCalls,
-      max_calls_per_process: perProcess,
-      run_id: runId,
-    };
-  }
-
   if (name === "route_qa_task") {
-    const requested = args.lane || args.job;
-    if (!requested) {
+    const laneKey = args.lane;
+    if (!laneKey) {
       throw new Error(`lane is required; use one of ${Object.keys(LANES).join(", ")}`);
     }
-    const laneKey = Object.hasOwn(LANES, requested)
-      ? requested
-      : Object.hasOwn(LEGACY_ALIASES, requested) ? LEGACY_ALIASES[requested] : null;
-    if (!laneKey) {
-      throw new Error(`unknown lane "${requested}"; use one of ${Object.keys(LANES).join(", ")}`);
+    if (!Object.hasOwn(LANES, laneKey)) {
+      throw new Error(`unknown lane "${laneKey}"; use one of ${Object.keys(LANES).join(", ")}`);
     }
     const lane = LANES[laneKey];
     const st = await status({ authCache: true });
@@ -475,7 +417,6 @@ export async function callTool(name, args = {}) {
 
     return {
       lane: laneKey,
-      requested,
       skill: lane.skill,
       summary: lane.summary,
       sensitive,
@@ -512,8 +453,6 @@ export async function callTool(name, args = {}) {
     }
     return handleAsk(args.profile.trim(), args);
   }
-  if (name === "ask_gpt") return handleAsk("gpt", args);
-  if (name === "ask_gemini") return handleAsk("gemini", args);
 
   throw new Error(`unknown tool ${name}`);
 }
@@ -571,7 +510,7 @@ export async function handleLine(line, send) {
       } catch (e) {
         return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `error: ${e?.message ?? String(e)}` }], isError: true } });
       }
-      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] } });
+      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, params?.name === "project_doctor" && !params.arguments?.verbose ? 0 : 2) }] } });
     }
     send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
   } catch (e) {

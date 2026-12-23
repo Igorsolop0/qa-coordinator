@@ -29,7 +29,7 @@ import {
   runDirectory,
   writeRunOutput,
 } from "../mcp/providers.mjs";
-import { callTool } from "../mcp/server.mjs";
+import { callTool, callsByRun } from "../mcp/server.mjs";
 
 const here = resolve(fileURLToPath(import.meta.url), "..");
 const serverPath = resolve(here, "../mcp/server.mjs");
@@ -44,7 +44,7 @@ function makeSandbox(limits = {}) {
   const project = join(top, "project");
   const outside = join(top, "outside");
   for (const dir of [home, run, project, outside]) mkdirSync(dir, { recursive: true });
-  // ask_* refuses to send anything until the project names the vendors that may read its code.
+  // ask_model refuses to send anything until the project names the vendors that may read its code.
   writeFileSync(join(project, "qa-coordinator.project.json"), JSON.stringify({ allowed_families: ["*"] }));
 
   const marker = join(top, "backend-calls.log");
@@ -521,8 +521,7 @@ test("an output_path that cannot be written as a file is refused before the mode
 
     await withProcessEnv(sb.env, async () => {
       const budget = async () => {
-        const st = await callTool("coordinator_status", { run_id: "unwritable" });
-        return [st.calls_used, st.process_calls_used];
+        return callsByRun.get("unwritable") || 0;
       };
       const before = await budget();
       for (const [target, message] of cases) {
@@ -588,8 +587,8 @@ test("a FIFO named like the project file fails every tool with an error instead 
   mkfifo(join(sb.project, "qa-coordinator.project.json"));
   const mcp = spawnMcpServer(sb.env);
   try {
-    for (const name of ["project_doctor", "coordinator_status"]) {
-      const res = await mcp.rpc("tools/call", { name, arguments: {} });
+    for (const [name, args] of [["project_doctor", { verbose: true }], ["route_qa_task", { lane: "e2e-review" }]]) {
+      const res = await mcp.rpc("tools/call", { name, arguments: args });
       const text = res.result.content[0].text;
       assert.match(text, /qa-coordinator\.project\.json is not a regular file/, `${name}: ${text.slice(0, 300)}`);
     }

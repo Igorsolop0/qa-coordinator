@@ -13,8 +13,8 @@
 ## Skills
 | Job | Skill |
 |---|---|
-| Tests for one API endpoint | `qa-skills:api-contract-writer` |
-| A browser test for one scenario | `qa-skills:e2e-writer` |
+| Tests for one API endpoint | `qa-coordinator:api-contract-writer` |
+| A browser test for one scenario | `qa-coordinator:e2e-writer` |
 
 ## Boundaries
 - Never call `POST /api/admin/reset`.

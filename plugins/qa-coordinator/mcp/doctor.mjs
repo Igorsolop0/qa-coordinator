@@ -37,7 +37,7 @@ const CHECK_ORDER = [
   "playwright-config",
   "env-example",
   "api-spec",
-  "qa-skills",
+  "bundled-skills",
   "dual-review",
 ];
 
@@ -585,7 +585,7 @@ export async function runDoctor(options = {}) {
   const connectedNote = suggestedFamilies.length
     ? `connected now: ${suggestedFamilies.join(", ")} (connected does not mean allowed)`
     : "no model is connected yet (connections lists the steps)";
-  const askFamilies = `before the first ask_* call, ask the user once which model families may receive this project's code, then write "policy_mode": "unrestricted" (any model they connect, now or later) or "allowed_families" with only the families they name to ${projectFile}; ${connectedNote}`;
+  const askFamilies = `before the first ask_model call, ask the user once which model families may receive this project's code, then write "policy_mode": "unrestricted" (any model they connect, now or later) or "allowed_families" with only the families they name to ${projectFile}; ${connectedNote}`;
   if (configError) {
     checks["model-policy"] = check("model-policy", "Allowed model families", "required", "missing", configError, "fix the configuration error named in detail, then run project_doctor again");
   } else if (policy.allowed_families === null) {
@@ -594,7 +594,7 @@ export async function runDoctor(options = {}) {
       "Allowed model families",
       "recommended",
       "missing",
-      `${projectFileExists ? `allowed_families is not set in ${projectFile}` : `${projectFile} does not exist`}; work that stays in this session can start, and ask_* calls wait for the answer`,
+      `${projectFileExists ? `allowed_families is not set in ${projectFile}` : `${projectFile} does not exist`}; work that stays in this session can start, and ask_model calls wait for the answer`,
       askFamilies,
     );
   } else if (policy.allowed_families.length === 0) {
@@ -631,7 +631,7 @@ export async function runDoctor(options = {}) {
       "recommended",
       "missing",
       `no ready profile; ${details.join("; ")}`,
-      `${fixes.join("; ")}; or make a profile of an allowed family ready (coordinator_status lists the setup steps)`,
+      `${fixes.join("; ")}; or make a profile of an allowed family ready (project_doctor with verbose: true lists the setup steps)`,
     );
   } else {
     checks["ready-profile"] = check(
@@ -695,9 +695,9 @@ export async function runDoctor(options = {}) {
     );
 
   const bundled = bundledSkillsState();
-  checks["qa-skills"] = bundled.missing.length === 0
-    ? check("qa-skills", "Bundled QA skills", "recommended", "ok", `the ${BUNDLED_SKILLS.length} QA skills are in ${bundled.dir}`)
-    : check("qa-skills", "Bundled QA skills", "recommended", "missing", `missing from ${bundled.dir}: ${bundled.missing.join(", ")}`, "reinstall the qa-coordinator plugin: claude plugin update qa-coordinator@qa-claude-skills");
+  checks["bundled-skills"] = bundled.missing.length === 0
+    ? check("bundled-skills", "Bundled QA skills", "recommended", "ok", `the ${BUNDLED_SKILLS.length} QA skills are in ${bundled.dir}`)
+    : check("bundled-skills", "Bundled QA skills", "recommended", "missing", `missing from ${bundled.dir}: ${bundled.missing.join(", ")}`, "reinstall the qa-coordinator plugin");
 
   const dualTitle = "Two reviewer families for any author";
   const addFamilyToPolicy = policy?.allowed_families ? " and add its family to allowed_families" : "";
@@ -713,7 +713,7 @@ export async function runDoctor(options = {}) {
       "recommended",
       "missing",
       `ready families: ${first}, ${second}; dual review works only when the author's model is from a third family; with an author from ${first} or ${second} only one independent reviewer remains`,
-      `make a profile of a third model family ready (coordinator_status lists the setup steps)${addFamilyToPolicy}`,
+      `make a profile of a third model family ready (project_doctor with verbose: true lists the setup steps)${addFamilyToPolicy}`,
     );
   } else {
     checks["dual-review"] = check(
@@ -722,11 +722,11 @@ export async function runDoctor(options = {}) {
       "recommended",
       "missing",
       `ready families: ${readyFamilies.join(", ") || "none"}; sensitive work needs two`,
-      `make a profile of a second model family ready (coordinator_status lists the setup steps)${addFamilyToPolicy}`,
+      `make a profile of a second model family ready (project_doctor with verbose: true lists the setup steps)${addFamilyToPolicy}`,
     );
   }
 
-  // Who can review. Without allowed_families the server refuses every ask_* call, so the state
+  // Who can review. Without allowed_families the server refuses every ask_model call, so the state
   // names the one question that opens them.
   const connected = connectionRows(profiles, policy).filter((row) => row.connected);
   const connectedFamilies = [...new Set(connected.map((row) => row.family).filter(Boolean))].sort();
@@ -748,7 +748,7 @@ export async function runDoctor(options = {}) {
         write_to: projectFile,
         key: "allowed_families",
       },
-      note: "ask the user the consent question once, before the first ask_* call; nothing else waits for it",
+      note: "ask the user the consent question once, before the first ask_model call; nothing else waits for it",
     };
   } else if (ready.length === 0) {
     const why = policy.allowed_families.length === 0
@@ -780,4 +780,35 @@ export async function runDoctor(options = {}) {
     missing_recommended: missing("recommended"),
     checks: ordered,
   };
+}
+
+const DETAIL_LIMIT = 90;
+
+// The default project_doctor answer: what a run uses, the checks that are not ok, and one line per
+// ready profile. The full answer (every check with its fix, every connection) is `verbose: true`.
+export function compactDoctor(full) {
+  const short = (text) => String(text).split(`${full.project_dir}${sep}`).join("").split(full.project_dir).join(".");
+  const clip = (text) => (text.length > DETAIL_LIMIT ? `${text.slice(0, DETAIL_LIMIT - 1)}…` : text);
+  const filled = (object) => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== null && value !== undefined && value.length !== 0));
+  const gate = filled(full.gate_commands);
+  for (const key of ["file", "cwd"]) if (gate[key]) gate[key] = short(gate[key]);
+  return filled({
+    ok: full.ok,
+    project_dir: full.project_dir,
+    test_dir: short(full.test_dir),
+    test_dir_exists: full.test_dir_exists ? null : false,
+    test_dir_source: full.test_dir_source,
+    test_dir_candidates: full.test_dir_source === "detected" ? [] : full.test_dir_candidates.map((candidate) => candidate.path),
+    frameworks: full.frameworks,
+    instruction_files: full.instruction_files.map(short),
+    run_dir: full.run_dir,
+    gate_commands: Object.keys(gate).length ? gate : null,
+    review: filled(full.review),
+    ready_profiles: full.connections.filter((row) => row.connected && !row.reason).map((row) => `${row.profile} (${row.family || "unknown family"})`),
+    // A required check stops real work, so it keeps its whole text and its fix.
+    checks: full.checks.filter((c) => c.status !== "ok").map((c) => (c.severity === "required"
+      ? `${c.id} (required): ${c.detail}; fix: ${c.fix}`
+      : `${c.id}: ${clip(short(c.detail))}`)),
+    more: "verbose: true lists every check with its fix, and each connection with its setup step",
+  });
 }

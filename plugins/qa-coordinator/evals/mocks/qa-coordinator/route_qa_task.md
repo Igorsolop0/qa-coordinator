@@ -1,8 +1,7 @@
 {
   "lane": "test-gen",
-  "requested": "test-gen",
   "skill": "e2e-writer / api-contract-writer",
-  "summary": "Generate Playwright API or E2E tests via qa-skills, then independently review.",
+  "summary": "Generate Playwright API or E2E tests with the bundled writer skills, then independently review.",
   "sensitive": false,
   "dual_review_possible": true,
   "reason": null,

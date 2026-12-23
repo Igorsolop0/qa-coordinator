@@ -2,26 +2,17 @@
   "tools": [
     {
       "name": "project_doctor",
-      "description": "Run this first, before route_qa_task or any ask_* call. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_* call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). connections lists every model profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
+      "description": "Run this first, before route_qa_task or ask_model. Read-only look at the project, so that the work can start without questions the project already answers. test_dir is the test folder and test_dir_source says how it was found (argument, project-file, detected, project-root); test_dir_candidates lists what else looks like one, frameworks names what it uses. gate_commands says where the project's lint, typecheck and test commands are: a section of the instruction file, or the scripts of package.json. review says who can check the work: ready, needs-consent (ask the user the one question in review.consent before the first ask_model call and write the answer to the project file), none-connected or none-allowed (do the work and say it had no independent review). ready_profiles names the connected models the policy does not block; review.state says whether ask_model may call them yet. checks lists only what is not ok. verbose: true returns every check with its fix, and connections with each profile and the step that connects it. run_dir is the folder output_path must be inside. ok is false only when the configuration cannot be read; a missing section or policy never stops the work, so do not answer the user with a list of what is missing: start on what they asked.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "test_dir": {
             "type": "string",
             "description": "Test project folder relative to the project root; overrides test_dir from qa-coordinator.project.json."
-          }
-        }
-      }
-    },
-    {
-      "name": "coordinator_status",
-      "description": "Inspect configured model profiles and backends: CLI binaries, auth readiness, whether an API key is present and where it comes from (key_source: env or store), the model family of each profile and backend (null when unknown) and each gateway backend's operator. CLI logins are probed fresh on every call; a probe that times out leaves the backend ready with auth_checked false and an auth_note. Reports the run budget (calls_used, max_calls_per_run) and the process ceiling (process_calls_used, max_calls_per_process); run_dir is the folder output_path must be inside. Never prints secret values.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "run_id": {
-            "type": "string",
-            "description": "Optional run id whose call budget should be reported."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Return the full report: every check and every connection."
           }
         }
       }
@@ -81,19 +72,9 @@
               "e2e-review",
               "bias-audit",
               "failure-triage",
-              "shift-left",
-              "test-plan",
-              "api-tests",
-              "e2e-tests",
-              "test-review",
-              "bias-check",
-              "red-run"
+              "shift-left"
             ],
-            "description": "QA lane (test-gen, api-contract-review, e2e-review, bias-audit, failure-triage, shift-left; legacy v0.1.0 job names also accepted)."
-          },
-          "job": {
-            "type": "string",
-            "description": "Legacy alias for lane (backwards compatibility with v0.1.0)."
+            "description": "QA lane."
           },
           "description": {
             "type": "string",
@@ -107,12 +88,15 @@
             "type": "string",
             "description": "Profile that authored the work; its model family is excluded from review and bias recommendations."
           }
-        }
+        },
+        "required": [
+          "lane"
+        ]
       }
     },
     {
       "name": "ask_model",
-      "description": "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, opencode, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
+      "description": "Send a report-only prompt to any configured profile (e.g. gpt, gemini, deepseek, glm, claude, ollama) using its CLI subscription or OpenAI-compatible/Gemini API fallback chain. A CLI that reports it is signed out is skipped. Each call counts against max_calls_per_run for its run_id (advisory: the caller picks the id) and against max_calls_per_process; a failed call gives its slot back. Never retype file content into the prompt: put paths in files and the server appends them. The answer's file:line citations are checked, and those that match nothing come back in unverified_citations. Every call leaves a record (prompt, answer or error, timeout, duration) in the calls folder of the run directory; log_path names it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -122,7 +106,18 @@
           },
           "prompt": {
             "type": "string",
-            "description": "Prompt text to send."
+            "description": "Prompt text to send. Give this or prompt_path."
+          },
+          "prompt_path": {
+            "type": "string",
+            "description": "Instead of prompt: a file inside the project or run directory whose content is the prompt."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files inside the project or run directory to append to the prompt, each under a header with its path. Relative paths resolve against cwd, else the project root. Secret and key files are refused; the whole prompt is capped at 400 KB."
           },
           "system": {
             "type": "string",
@@ -157,88 +152,7 @@
           }
         },
         "required": [
-          "profile",
-          "prompt"
-        ]
-      }
-    },
-    {
-      "name": "ask_gpt",
-      "description": "Backwards-compatible alias for ask_model with profile='gpt' (Codex CLI subscription -> OpenAI API fallback).",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "prompt": {
-            "type": "string"
-          },
-          "system": {
-            "type": "string"
-          },
-          "model": {
-            "type": "string"
-          },
-          "timeout_ms": {
-            "type": "number",
-            "description": "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000."
-          },
-          "cwd": {
-            "type": "string"
-          },
-          "images": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "output_path": {
-            "type": "string"
-          },
-          "run_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "prompt"
-        ]
-      }
-    },
-    {
-      "name": "ask_gemini",
-      "description": "Backwards-compatible alias for ask_model with profile='gemini' (Antigravity CLI -> Gemini CLI -> Gemini API fallback).",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "prompt": {
-            "type": "string"
-          },
-          "system": {
-            "type": "string"
-          },
-          "model": {
-            "type": "string"
-          },
-          "timeout_ms": {
-            "type": "number",
-            "description": "Optional. Leave it out: the default is 300000 (5 minutes), and a review often takes 1 to 3 minutes. A value under 120000 is raised to 120000."
-          },
-          "cwd": {
-            "type": "string"
-          },
-          "images": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "output_path": {
-            "type": "string"
-          },
-          "run_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "prompt"
+          "profile"
         ]
       }
     }

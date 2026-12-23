@@ -62,7 +62,7 @@ function sandbox() {
   const project = join(root, "project");
   const bin = join(root, "bin");
   for (const dir of [home, project, bin]) mkdirSync(dir);
-  for (const name of ["agy", "opencode", "claude", "codex", "gemini"]) writeMock(join(bin, name));
+  for (const name of ["agy", "relay", "claude", "codex", "gemini"]) writeMock(join(bin, name));
   const env = {
     PATH: `${bin}${delimiter}${nodeDir}`,
     HOME: home,
@@ -76,7 +76,7 @@ function sandbox() {
     return path;
   };
   const writeProject = (content) => writeFileSync(join(project, "qa-coordinator.project.json"), JSON.stringify(content));
-  // ask_* sends nothing until the project names who may read its code; a test that is about the
+  // ask_model sends nothing until the project names who may read its code; a test that is about the
   // policy writes its own file over this one.
   writeProject({ allowed_families: ["*"] });
   return { root, home, project, bin, env, writeConfig, writeProject, cleanup: () => rmSync(root, { recursive: true, force: true }) };
@@ -84,6 +84,11 @@ function sandbox() {
 
 function cli(id, command, family) {
   return { id, transport: "cli", command, args: [], promptMode: "stdin", ...(family ? { family } : {}) };
+}
+
+// A CLI that can run several vendors' models and names no operator, next to the built-in profiles.
+function relayProfile(box) {
+  return { backends: [{ ...cli("relay-cli", join(box.bin, "relay")), gateway: true, modelFlag: "--model", model_env: "QA_RELAY_MODEL" }] };
 }
 
 function withProcessEnv(env, fn) {
@@ -106,47 +111,49 @@ test("built-in gateways take the family of the model they will run; fixed backen
   const api = await startOpenAiMock();
   clearAuthCache();
   try {
-    const base = { ...box.env, OPENROUTER_API_KEY: "or-key-value", OPENROUTER_BASE_URL: api.baseUrl };
+    const relayConfig = join(box.root, "relay.json");
+    writeFileSync(relayConfig, JSON.stringify({ profiles: { relay: relayProfile(box) } }));
+    const base = { ...box.env, QA_COORDINATOR_CONFIG: relayConfig, OPENROUTER_API_KEY: "or-key-value", OPENROUTER_BASE_URL: api.baseUrl };
 
     const plain = await status({ env: base });
     assert.equal(plain.profiles.gemini.active_backend, "antigravity-cli");
     assert.equal(plain.profiles.gemini.family, "google");
-    assert.equal(plain.profiles.opencode.ready, true);
-    assert.equal(plain.profiles.opencode.family, null);
+    assert.equal(plain.profiles.relay.ready, true);
+    assert.equal(plain.profiles.relay.family, null);
     assert.equal(plain.profiles.claude.family, "anthropic");
     assert.equal(plain.profiles.openrouter.ready, false);
     assert.equal(plain.profiles.openrouter.family, null);
-    assert.equal(plain.profiles.opencode.backends[0].gateway, true);
+    assert.equal(plain.profiles.relay.backends[0].gateway, true);
     assert.equal(plain.profiles.claude.backends[0].gateway, false);
 
     const modelled = {
       ...base,
       QA_ANTIGRAVITY_MODEL: "claude-opus-4-6",
-      QA_OPENCODE_MODEL: "openai/gpt-5",
+      QA_RELAY_MODEL: "openai/gpt-5",
       QA_OPENROUTER_MODEL: "deepseek/deepseek-v4",
       QA_CLAUDE_MODEL: "gpt-5",
     };
     const st = await status({ env: modelled });
     assert.equal(st.profiles.gemini.family, "anthropic");
-    assert.equal(st.profiles.opencode.family, "openai");
+    assert.equal(st.profiles.relay.family, "openai");
     assert.equal(st.profiles.openrouter.ready, true);
     assert.equal(st.profiles.openrouter.family, "deepseek");
     assert.equal(st.profiles.claude.family, "anthropic");
 
-    const unknown = await status({ env: { ...base, QA_OPENCODE_MODEL: "kimi-k2" } });
-    assert.equal(unknown.profiles.opencode.ready, true);
-    assert.equal(unknown.profiles.opencode.family, null);
+    const unknown = await status({ env: { ...base, QA_RELAY_MODEL: "kimi-k2" } });
+    assert.equal(unknown.profiles.relay.ready, true);
+    assert.equal(unknown.profiles.relay.family, null);
 
-    const opencode = await askProfile("opencode", "review", { env: modelled, cwd: box.project });
-    assert.equal(opencode.family, "openai");
-    assert.match(opencode.text, /--model\|openai\/gpt-5/);
+    const relayed = await askProfile("relay", "review", { env: modelled, cwd: box.project });
+    assert.equal(relayed.family, "openai");
+    assert.match(relayed.text, /--model\|openai\/gpt-5/);
     const routed = await askProfile("openrouter", "review", { env: modelled, cwd: box.project });
     assert.equal(routed.family, "deepseek");
     assert.equal(api.requests.at(-1).body.model, "deepseek/deepseek-v4");
 
     const doctor = await runDoctor({ env: modelled });
     const ready = doctor.checks.find((c) => c.id === "ready-profile").detail;
-    for (const expected of ["gemini (anthropic)", "opencode (openai)", "claude (anthropic)", "openrouter (deepseek)"]) {
+    for (const expected of ["gemini (anthropic)", "relay (openai)", "claude (anthropic)", "openrouter (deepseek)"]) {
       assert.ok(ready.includes(expected), `${expected} in ${ready}`);
     }
 
@@ -163,8 +170,8 @@ test("built-in gateways take the family of the model they will run; fixed backen
     assert.equal(allowed.profiles.gemini.ready, true);
     assert.equal(allowed.profiles.gemini.family, "anthropic");
     assert.equal(allowed.profiles.gemini.backends[0].operator, "google");
-    assert.equal(allowed.profiles.opencode.ready, false);
-    assert.equal(allowed.profiles.opencode.reason, 'family "openai" is not allowed by qa-coordinator.project.json');
+    assert.equal(allowed.profiles.relay.ready, false);
+    assert.equal(allowed.profiles.relay.reason, 'family "openai" is not allowed by qa-coordinator.project.json');
     const gemini = await askProfile("gemini", "review", { env: modelled, cwd: box.project });
     assert.equal(gemini.family, "anthropic");
 
@@ -223,7 +230,7 @@ test("a per-call model of another family never reaches a fixed backend, and a co
     const odd = writeMock(join(box.root, "claude-tools", "mock"));
     const configPath = box.writeConfig({
       gpt: { family: "openai", backends: [{ id: "codex-cli", transport: "cli", preset: "codex", model: "" }] },
-      opencode: { backends: [{ id: "opencode-cli", transport: "cli", preset: "opencode", model: "" }] },
+      relay: relayProfile(box),
       grok: { backends: [cli("grok-cli", odd, "xai")] },
     });
     const env = { ...box.env, QA_COORDINATOR_CONFIG: configPath };
@@ -236,7 +243,7 @@ test("a per-call model of another family never reaches a fixed backend, and a co
     const same = await askProfile("gpt", "review", { env, cwd: box.project, model: "gpt-5.5" });
     assert.match(same.text, /^MOCK:exec\|-m\|gpt-5\.5\|/);
 
-    const gateway = await askProfile("opencode", "review", { env, cwd: box.project, model: "deepseek/deepseek-v4" });
+    const gateway = await askProfile("relay", "review", { env, cwd: box.project, model: "deepseek/deepseek-v4" });
     assert.match(gateway.text, /--model\|deepseek\/deepseek-v4/);
     assert.equal(gateway.family, "deepseek");
 
@@ -255,14 +262,14 @@ test("route_qa_task skips ready profiles of an unknown family and says how to na
     const mock = join(box.bin, "codex");
     const configPath = box.writeConfig({
       gpt: { family: "openai", backends: [cli("gpt-cli", mock, "openai")] },
-      opencode: { backends: [{ id: "opencode-cli", transport: "cli", preset: "opencode", model: "" }] },
+      relay: relayProfile(box),
       kimi: { backends: [{ ...cli("kimi-cli", mock), model: "kimi-k2" }] },
     });
     await withProcessEnv({ ...box.env, QA_COORDINATOR_CONFIG: configPath }, async () => {
       const routed = await callTool("route_qa_task", { lane: "api-contract-review", sensitive: true, author_profile: "claude" });
       assert.deepEqual(routed.reviewers, ["gpt"]);
       assert.equal(routed.dual_review_possible, false);
-      assert.deepEqual(routed.skipped.map((s) => s.profile), ["opencode", "kimi"]);
+      assert.deepEqual(routed.skipped.map((s) => s.profile), ["relay", "kimi"]);
       const [gateway, custom] = routed.skipped;
       assert.match(gateway.reason, /model id/);
       assert.match(gateway.reason, /"gateway": false/);

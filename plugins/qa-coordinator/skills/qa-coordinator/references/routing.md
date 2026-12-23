@@ -1,8 +1,8 @@
-# Model routing for QA lanes (v0.4.3)
+# Model routing for QA lanes (v0.5.0)
 
 `qa-coordinator` separates **who writes** from **who reviews** and **who reads for blind spots**.
-The MCP server's `route_qa_task` picks ready profiles by model family, from what
-`coordinator_status` finds on this machine at run time.
+The MCP server's `route_qa_task` picks ready profiles by model family, from the profiles
+that are ready on this machine at run time.
 
 ## Lanes
 
@@ -15,8 +15,7 @@ The MCP server's `route_qa_task` picks ready profiles by model family, from what
 | `failure-triage` | a red run | `qa-coordinator:pw-failure-triage` |
 | `bias-audit` | a blind read only | none |
 
-`route_qa_task` also accepts the older lane names `test-plan`, `api-tests`, `e2e-tests`,
-`test-review`, `bias-check` and `red-run`. Its `skill` field names the skill without the
+`route_qa_task`'s `skill` field names the skill without the
 `qa-coordinator:` prefix.
 
 The order in which the server tries candidates for author, reviewer and bias reader lives in the
@@ -38,7 +37,7 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
     `models.json`, else the profile's `family`, else the API host name. A model id from the
     environment, the project file or a call never changes it, and a call's `model` of another
     family is ignored there.
-  - A **gateway** (`gateway: true`; built in: the `agy` and `opencode` CLIs and the `openrouter`
+  - A **gateway** (`gateway: true`; built in: the `agy` CLI and the `openrouter`
     API) can run models of several vendors, so its family follows the model it will run (config,
     `*_MODEL` env, project file or the call's `model`). With no model it is the preset's default
     (`agy`: `google`) or unknown; with a model id the server does not recognise it is unknown.
@@ -54,15 +53,15 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
 - **`allowed_families`:** the project lists, in `qa-coordinator.project.json`, the model families
   that may receive its code. `"policy_mode": "unrestricted"` (or `allowed_families: ["*"]`) allows
   any connected model, including one connected later. A profile of any other family is reported `ready: false` with the
-  reason `family "<x>" is not allowed by qa-coordinator.project.json`, `ask_*` refuses it, and
+  reason `family "<x>" is not allowed by qa-coordinator.project.json`, `ask_model` refuses it, and
   routing never recommends it. A gateway's `operator` sees the code too (`agy`: `google`,
-  `openrouter`: `openrouter`; `opencode` has none, it calls the providers directly), so a gateway is
+  `openrouter`: `openrouter`; a custom gateway CLI with no `operator` has none), so a gateway is
   allowed only when its operator and its model family are both listed; otherwise the reason names
   `gateway operator "<x>"`. Independence in routing uses the model family only. Do not reach a
   refused family another way. A provider the user added whose model belongs to another vendor
   carries its own name as operator in the same way. `"*"` in the list allows every connected
   model, and `[]` allows none. Without the key the
-  server refuses every `ask_*` call: `project_doctor` returns `review.state: "needs-consent"` with
+  server refuses every `ask_model` call: `project_doctor` returns `review.state: "needs-consent"` with
   the one question to ask the user, and work that stays in the session goes on meanwhile.
 - **Dual-reviewer rule:** work is sensitive when `description` contains one of the built-in generic
   money, auth or privacy words, or one of the project's `sensitive_terms` (whole words, case
@@ -72,8 +71,8 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
   `reason`. The `bias-audit` lane has no review step: `reviewers` is empty and
   `recommended.reviewer` is null.
 - **Prompts carry everything:** a reviewer or reader reached through `ask_model` sees only the text
-  of its prompt. Paste the requirement, the criteria, the candidate files with their paths, and the
-  gate evidence. Split a candidate too large for one prompt by file group, one review file each.
+  of its prompt and the files the server appends to it. Write the requirement and criteria in the
+  prompt, and pass the candidate files and the gate evidence as `files`. Split a candidate too large for one prompt by file group, one review file each.
 - **Blind bias read:** the bias reader receives the requirement, the candidate and the gate
   evidence, never the author's reasoning or another reviewer's verdict. It is never of the
   author's family and never one of the reviewers. The router prefers a family that no reviewer
@@ -84,10 +83,10 @@ recommendation from its result (`recommended.author`, `recommended.reviewer`, `r
   run in read-only, plan or sandbox mode.
 - **Graceful skip:** if no bias reader is ready, write `Bias reader skipped: <reason>` in the run
   record, with `bias_reader_note` as the reason.
-- **Call budget:** `max_calls_per_run` (default 20) counts `ask_*` calls per `run_id`. The caller
+- **Call budget:** `max_calls_per_run` (default 20) counts `ask_model` calls per `run_id`. The caller
   picks `run_id`, so this budget is advisory; `max_calls_per_process` (default 100) caps every call
   the server process makes. A call takes its slot before it starts and gives it back if it fails.
-  `coordinator_status` reports `calls_used` and `process_calls_used`.
+  A refused call says which limit it reached.
 - **Unready authors are omitted:** routing never returns an author candidate that is not ready.
 
 ## How each provider is reached
@@ -102,16 +101,15 @@ The server runs these; the skill never calls a model CLI itself.
 | `gemini` (`antigravity`) | `agy` | gateway, operator `google`; `google` without a model | `agy login --status` | prompt on stdin, `--mode plan --sandbox --disable-slash-commands --output-format text` |
 | `gemini` (`gemini-cli`) | `gemini` | `google` | `gemini auth status` | prompt on stdin, `--approval-mode default` (headless plan mode can exit into YOLO, so it is not used) |
 | `claude` (`claude`) | `claude` | `anthropic` | `claude auth status` | `claude -p --permission-mode plan --tools "" --strict-mcp-config --setting-sources user --disable-slash-commands --output-format text` (prompt on stdin, without `--bare`, so the project's MCP servers, hooks, settings and commands stay out) |
-| `opencode` (`opencode`) | `opencode` | gateway, no operator; unknown without a model | `opencode auth list --format json` | `opencode run --archived --agent plan` (prompt on stdin; images via `--file`) |
 
 The system text of a call goes into the stdin prompt for every preset, never on the command line.
 A CLI runs in the project root unless the call passes a `cwd`.
 
 Auth probes run at the same time for every backend and take at most 2.5 s each. A probe that does
 not answer in time leaves the backend ready with `auth_checked: false` and an `auth_note`; a probe
-that cannot start makes it not ready, with the error code in `reason`. `coordinator_status` always
-probes again; `route_qa_task`, `project_doctor` and `ask_*` reuse a result for up to 30 seconds.
-`ask_*` skips a CLI whose probe says it is signed out, so the fallback chain moves on instead of
+that cannot start makes it not ready, with the error code in `reason`. `ask-model.mjs --check` always
+probes again; `route_qa_task`, `project_doctor` and `ask_model` reuse a result for up to 30 seconds.
+`ask_model` skips a CLI whose probe says it is signed out, so the fallback chain moves on instead of
 waiting for an interactive login.
 
 A CLI backend attaches images only when it has both `supportsImages` and an `imageFlag`; any

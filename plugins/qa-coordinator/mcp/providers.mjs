@@ -1,4 +1,4 @@
-// Hybrid multi-model provider router for qa-coordinator v0.4.3 (zero external dependencies).
+// Hybrid multi-model provider router for qa-coordinator v0.5.0 (zero external dependencies).
 // Transports:
 //   1. "cli"               — invokes official local CLI binaries in a read-only / plan mode
 //   2. "openai-compatible" — standard /chat/completions HTTP adapter
@@ -42,7 +42,6 @@ const FORBIDDEN_PROJECT_KEYS = new Set([
   "transport",
   "backend",
   "preset",
-  "headers",
   "promptMode",
   "prompt_mode",
 ]);
@@ -147,19 +146,6 @@ export const CLI_PRESETS = {
     family: "anthropic",
     supportsImages: false,
     notes: "Claude Pro / Max subscription via Claude Code CLI in plan mode with tools disabled",
-  },
-  opencode: {
-    command: "opencode",
-    args: ["run", "--archived", "--agent", "plan"],
-    modelFlag: "--model",
-    promptMode: "stdin",
-    imageFlag: "--file",
-    loginCommand: "opencode auth login",
-    authProbe: ["auth", "list", "--format", "json"],
-    authProbeKind: "opencode-list",
-    gateway: true,
-    supportsImages: true,
-    notes: "OpenCode CLI plan agent; it calls the providers it is signed in to. File edits are denied; images attach with --file.",
   },
 };
 
@@ -290,12 +276,6 @@ export const DEFAULT_CONFIG = {
           model: "grok-4.7",
           family: "xai",
         },
-      ],
-    },
-    opencode: {
-      description: "OpenCode CLI (multi-provider local auth)",
-      backends: [
-        { id: "opencode-cli", transport: "cli", preset: "opencode", model_env: "QA_OPENCODE_MODEL", model: "" },
       ],
     },
     ollama: {
@@ -448,11 +428,9 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     command: raw.command || preset?.command || null,
     args: Array.isArray(raw.args) ? raw.args : preset?.args ? [...preset.args] : null,
     modelFlag: raw.modelFlag || raw.model_flag || preset?.modelFlag || null,
-    systemFlag: raw.systemFlag || raw.system_flag || preset?.systemFlag || null,
     promptMode: raw.promptMode || raw.prompt_mode || preset?.promptMode || "stdin",
     loginCommand: raw.loginCommand || raw.login_command || preset?.loginCommand || null,
     authProbe: raw.authProbe || raw.auth_probe || preset?.authProbe || null,
-    authProbeKind: raw.authProbeKind || raw.auth_probe_kind || preset?.authProbeKind || "exit",
     imageFlag,
     supportsImages: raw.supportsImages ?? raw.supports_images ?? preset?.supportsImages ?? (transport !== "cli" || Boolean(imageFlag)),
     baseUrl,
@@ -466,7 +444,6 @@ function normalizeBackend(raw, fallbackId = "default", profileFamily = "") {
     keyCheck: typeof raw.key_check === "string" && /^\/[A-Za-z0-9/_.-]{1,80}$/.test(raw.key_check)
       ? raw.key_check
       : raw.key_check !== false && raw.keyCheck !== false,
-    headers: raw.headers && typeof raw.headers === "object" ? raw.headers : {},
   };
 }
 
@@ -929,21 +906,73 @@ function scrubbedEnv(env, backend) {
   return out;
 }
 
-function redactSecrets(text, env = process.env) {
+// Tokens that vendors mark with a prefix, and signed tokens. Global: redactSecrets replaces each one.
+// Every pattern here and below reads a long line in linear time: bounded repeats, and no start
+// inside a run of the characters it repeats.
+const TOKEN_SHAPES = [
+  /\b(sk|rk|xai)-[A-Za-z0-9_\-]{8,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\b[sr]k_(live|test)_[A-Za-z0-9]{16,}\b/g,
+  /\bwhsec_[A-Za-z0-9]{24,}\b/g,
+  /\bhf_[A-Za-z0-9]{30,}\b/g,
+  /\b(AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\bAIza[0-9A-Za-z_\-]{35}\b/g,
+  /\bxox[abeprs]-[A-Za-z0-9\-]{10,}/g,
+  /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\bglpat-[A-Za-z0-9_\-]{20,}/g,
+  /\bAccountKey=[A-Za-z0-9+\/]{40,}={0,2}/g,
+  /(?<![A-Za-z0-9_\-.])SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}/g,
+  /(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}/g,
+];
+// Not global: only tested, one line at a time.
+const SECRET_NAME_IN_CODE = "(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)";
+// A value with a digit and a letter, which a key has and a selector such as "input[name=password]" has not.
+const MIXED = (charset) => `(?=${charset}{0,200}\\d)(?=${charset}{0,200}[A-Za-z])`;
+const BARE_VALUE = "[^\\s.,;(){}$\"'`<>\\[\\]]{8,}\\s*$";
+const CREDENTIAL_SHAPES = [
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY( BLOCK)?-----/,
+  // user:password@ in a URL, also with no user.
+  /\b[a-z][a-z0-9+.\-]{0,30}:\/\/[^\s\/:@]{0,200}:[^\s\/@]{3,200}@/i,
+  /\bBasic\s{1,8}[A-Za-z0-9+\/]{16,}={0,2}/,
+  // A quoted literal assigned to a secret-like name: password: "...", apiKey: string = '...'.
+  new RegExp(`${SECRET_NAME_IN_CODE}[\\w-]{0,40}["']?(?:\\s{0,4}:\\s{0,4}[\\w<>|\\[\\]]{1,30})?\\s{0,8}[:=]\\s{0,8}["'\`]${MIXED("[^\"'`]")}[^"'\`\\s\${}]{8,}["'\`]`, "i"),
+  // A bare value on a line that starts with a secret-like key: YAML, .properties, ini.
+  new RegExp(`^\\s*(?:export\\s{1,4})?[\\w.-]{0,60}${SECRET_NAME_IN_CODE}[\\w.-]{0,60}\\s{0,8}[=:]\\s{0,8}${MIXED("\\S")}${BARE_VALUE}`, "i"),
+  // The same for an env-style name, whatever the value holds: DB_PASSWORD=changeme.
+  new RegExp(`^\\s*(?:export\\s{1,4})?[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|PASS|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[A-Z0-9_]{0,60}\\s{0,8}[=:]\\s{0,8}${BARE_VALUE}`),
+];
+// An environment variable that holds a secret: the word ends a part of the name, so KEYCLOAK_URL
+// and KEYBOARD_LAYOUT are not secrets and NPM_AUTHTOKEN is.
+const SECRET_ENV_NAME = /(KEYS?|TOKENS?|SECRETS?|PASSWORDS?|PASSWD|CREDENTIALS?)(_|$)/i;
+
+export function redactSecrets(text, env = process.env) {
   let out = String(text || "");
   const secrets = [];
   for (const [key, value] of Object.entries(env || {})) {
     if (!value || String(value).length < 8) continue;
-    if (/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(key)) secrets.push(String(value));
+    if (SECRET_ENV_NAME.test(key)) secrets.push(String(value));
   }
   for (const value of Object.values(readStoredKeys(env).keys)) {
     if (value.length >= 8) secrets.push(value);
   }
   secrets.sort((a, b) => b.length - a.length);
   for (const secret of secrets) out = out.split(secret).join("[redacted]");
-  out = out.replace(/\b(sk|rk|xai|ghp|github_pat)-[A-Za-z0-9_\-]{8,}\b/g, "[redacted]");
+  for (const pattern of TOKEN_SHAPES) out = out.replace(pattern, "[redacted]");
   out = out.replace(/\bBearer\s+[A-Za-z0-9._\-+=\/]{8,}/gi, "Bearer [redacted]");
   return out;
+}
+
+// The line (from 1) of the first thing in a text that looks like a key, token or password, or 0.
+// Stricter than redactSecrets: it decides whether a file may leave the machine, so it also reads
+// credentials in URLs and literal values assigned to a secret-like name.
+export function secretLine(text, env = process.env) {
+  const rows = String(text || "").split("\n");
+  const redacted = redactSecrets(rows.join("\n"), env).split("\n");
+  for (const [index, row] of rows.entries()) {
+    if (redacted[index] !== row || CREDENTIAL_SHAPES.some((pattern) => pattern.test(row))) return index + 1;
+  }
+  return 0;
 }
 
 // SIGTERM now, SIGKILL after a grace period, and the pipes closed at once so that a grandchild
@@ -1002,24 +1031,6 @@ function capAppend(current, chunk, max) {
   return next.length > max ? next.slice(0, max) : next;
 }
 
-function opencodeLoggedIn(stdout) {
-  const text = String(stdout || "").trim();
-  if (!text) return false;
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed)) return parsed.length > 0;
-    if (parsed && typeof parsed === "object") {
-      const lists = [parsed.credentials, parsed.integrations, parsed.accounts, parsed.providers].filter(Array.isArray);
-      if (lists.length) return lists.some((list) => list.length > 0);
-      if (typeof parsed.count === "number") return parsed.count > 0;
-    }
-  } catch {
-    // Fall through to text heuristics.
-  }
-  if (/\b0 credentials\b/i.test(text) || /no authenticated/i.test(text)) return false;
-  return /\b(stored|environment|oauth|api key)\b/i.test(text);
-}
-
 const authCache = new Map();
 
 export function clearAuthCache() {
@@ -1030,16 +1041,13 @@ async function runAuthProbe(commandPath, backend, env, timeoutMs) {
   const result = await spawnCaptured(commandPath, backend.authProbe, { env: scrubbedEnv(env, backend), timeoutMs });
   if (result.error) return { state: "spawn-error", code: result.error.code || result.error.message };
   if (result.timedOut) return { state: "timeout", timeoutMs };
-  const loggedIn = backend.authProbeKind === "opencode-list"
-    ? result.status === 0 && opencodeLoggedIn(result.stdout)
-    : result.status === 0;
-  return { state: loggedIn ? "signed-in" : "signed-out" };
+  return { state: result.status === 0 ? "signed-in" : "signed-out" };
 }
 
 // Auth results live for AUTH_CACHE_TTL_MS, keyed by binary and probe. useCache: false probes again
 // and refills the entry.
 function checkCliAuth(commandPath, backend, env, { useCache = false, timeoutMs = AUTH_PROBE_TIMEOUT_MS } = {}) {
-  const key = JSON.stringify([commandPath, backend.authProbe, backend.authProbeKind]);
+  const key = JSON.stringify([commandPath, backend.authProbe]);
   const hit = authCache.get(key);
   if (useCache && hit && (hit.expires === null || hit.expires > Date.now())) return hit.promise;
   const entry = { expires: null, promise: null };
@@ -1309,8 +1317,7 @@ function loadImages(images = [], options = {}) {
 
 export function buildCliInvocation(backend, { prompt, system, model, images = [] }) {
   let effectivePrompt = prompt;
-  const usesSystemFlag = Boolean(system && backend.systemFlag);
-  if (system && !usesSystemFlag && !(backend.args || []).some((a) => a.includes("{{system}}"))) {
+  if (system && !(backend.args || []).some((a) => a.includes("{{system}}"))) {
     effectivePrompt = `<system>\n${system}\n</system>\n\n${prompt}`;
   }
 
@@ -1339,15 +1346,12 @@ export function buildCliInvocation(backend, { prompt, system, model, images = []
   if (model && backend.modelFlag && !templateArgs.some((a) => a.includes("{{model}}"))) {
     prefixArgs.push(backend.modelFlag, model);
   }
-  if (usesSystemFlag) {
-    prefixArgs.push(backend.systemFlag, system);
-  }
   if (images.length && backend.imageFlag) {
     for (const image of images) prefixArgs.push(backend.imageFlag, image);
   }
 
   let finalArgs;
-  if (backend.preset === "codex" || backend.preset === "opencode" || expandedArgs[0] === "exec" || expandedArgs[0] === "run") {
+  if (backend.preset === "codex" || expandedArgs[0] === "exec" || expandedArgs[0] === "run") {
     finalArgs = expandedArgs.length ? [expandedArgs[0], ...prefixArgs, ...expandedArgs.slice(1)] : [...prefixArgs];
   } else {
     finalArgs = [...prefixArgs, ...expandedArgs];
@@ -1505,10 +1509,7 @@ async function runOpenAiCompatibleBackend(backend, { prompt, system, model, imag
   const maxTokensParam = backend.maxTokensParam || (baseUrl.includes("api.openai.com") ? "max_completion_tokens" : "max_tokens");
   const payload = { model, messages, [maxTokensParam]: maxOut };
 
-  const headers = {
-    "Content-Type": "application/json",
-    ...backend.headers,
-  };
+  const headers = { "Content-Type": "application/json" };
   if (key) headers.Authorization = `Bearer ${key}`;
 
   const ctl = new AbortController();
@@ -1634,7 +1635,6 @@ async function runAnthropicApiBackend(backend, { prompt, system, model, images, 
         "Content-Type": "application/json",
         "x-api-key": key,
         "anthropic-version": ANTHROPIC_VERSION,
-        ...backend.headers,
       },
       body: JSON.stringify(payload),
       signal: ctl.signal,
@@ -1687,7 +1687,7 @@ export async function checkApiKey(backend, key, options = {}) {
   if (!baseUrl) return { check: "not-checked", note: "no base URL" };
   if (backend.keyCheck === false) return { check: "not-checked", note: "the key check is turned off for this provider" };
   let url = `${baseUrl}${typeof backend.keyCheck === "string" ? backend.keyCheck : "/models"}`;
-  const headers = { ...backend.headers };
+  const headers = {};
   if (backend.transport === "gemini-api") {
     headers["x-goog-api-key"] = key;
   } else if (backend.transport === "anthropic-api") {
@@ -1730,9 +1730,10 @@ export function consentMissing(env = process.env, projectDir) {
   return `this project has not said which model vendors may read its code, so nothing was sent. Ask the user once (project_doctor returns the question in review.consent), write their answer as "allowed_families" in ${file}, then call again`;
 }
 
-export async function askProfile(profileName, prompt, options = {}) {
+// The profile with the backends the project's policy lets the prompt reach. Throws when there is
+// none, so that a caller can refuse before it reads anything meant for the prompt.
+export function permittedProfile(profileName, options = {}) {
   const env = options.env || process.env;
-  const cwd = options.cwd ? confineWorkingDirectory(options.cwd, env) : undefined;
   const { config } = loadConfig({ configPath: options.configPath, env, projectDir: options.projectDir || projectDirectory(env) });
   const configured = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : null;
   if (!configured || configured.backends.length === 0) {
@@ -1743,20 +1744,25 @@ export async function askProfile(profileName, prompt, options = {}) {
   const allowed = config.policy.allowed_families;
   if (!allowed) throw new Error(consentMissing(env, options.projectDir));
   const blocked = [];
-  {
-    for (const backend of configured.backends) {
-      const routed = backendFamily(backend, resolveModel(backend, null, env), env);
-      const called = backendFamily(backend, resolveModel(backend, options.model, env), env);
-      if (routed.error || called.error) continue;
-      const subject = `backend "${backend.id}"`;
-      const denial = policyDenial(allowed, routed, subject) || policyDenial(allowed, called, subject);
-      if (denial) blocked.push({ backend, reason: denial.reason });
-    }
-    if (blocked.length === configured.backends.length) {
-      throw new Error(`profile "${profileName}" is not ready: ${blocked[0].reason}`);
-    }
+  for (const backend of configured.backends) {
+    const routed = backendFamily(backend, resolveModel(backend, null, env), env);
+    const called = backendFamily(backend, resolveModel(backend, options.model, env), env);
+    if (routed.error || called.error) continue;
+    const subject = `backend "${backend.id}"`;
+    const denial = policyDenial(allowed, routed, subject) || policyDenial(allowed, called, subject);
+    if (denial) blocked.push({ backend, reason: denial.reason });
+  }
+  if (blocked.length === configured.backends.length) {
+    throw new Error(`profile "${profileName}" is not ready: ${blocked[0].reason}`);
   }
   const profile = { ...configured, backends: configured.backends.filter((b) => !blocked.some((x) => x.backend === b)) };
+  return { config, profile, blocked };
+}
+
+export async function askProfile(profileName, prompt, options = {}) {
+  const env = options.env || process.env;
+  const cwd = options.cwd ? confineWorkingDirectory(options.cwd, env) : undefined;
+  const { config, profile, blocked } = permittedProfile(profileName, options);
 
   const limits = config.limits || {};
   const timeoutMs = options.timeoutMs || (limits.timeout_seconds || 300) * 1000;

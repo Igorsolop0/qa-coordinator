@@ -148,7 +148,7 @@ process.stdout.write("SHOULD_NOT_RUN");
   return { stdinScript, argScript, failScript, slowScript, earlyExit, envDump, authOk, authNo };
 }
 
-// ask_* refuses to send anything until the project names the vendors that may read its code.
+// ask_model refuses to send anything until the project names the vendors that may read its code.
 function allowAnyModel(projectDir) {
   writeFileSync(join(projectDir, "qa-coordinator.project.json"), JSON.stringify({ allowed_families: ["*"] }));
 }
@@ -417,7 +417,7 @@ test("Fallback chain: falls back from unavailable/failing CLI to OpenAI-compatib
   }
 });
 
-test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, route_qa_task, ask_model, ask_gpt", async () => {
+test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, project_doctor, route_qa_task, ask_model", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qa-coord-mcp-"));
   allowAnyModel(dir);
   const mock = await startMockHttpServer();
@@ -454,7 +454,7 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
   try {
     const init = await mcp.rpc("initialize", { protocolVersion: "1999-01-01" });
     assert.equal(init.result.serverInfo.name, "qa-coordinator");
-    assert.equal(init.result.serverInfo.version, "0.4.3");
+    assert.equal(init.result.serverInfo.version, "0.5.0");
     assert.equal(init.result.protocolVersion, "2025-06-18");
 
     const ping = await mcp.rpc("ping");
@@ -462,16 +462,13 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
 
     const list = await mcp.rpc("tools/list");
     const toolNames = list.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["project_doctor", "coordinator_status", "connect_model", "route_qa_task", "ask_model", "ask_gpt", "ask_gemini"]);
+    assert.deepEqual(toolNames, ["project_doctor", "connect_model", "route_qa_task", "ask_model"]);
 
-    const statusRes = await mcp.rpc("tools/call", { name: "coordinator_status", arguments: {} });
-    const statusText = statusRes.result.content[0].text;
-    assert.ok(!statusText.includes("secret-ds-value-must-never-leak"), "must never leak API keys");
-    const statusObj = JSON.parse(statusText);
-    assert.equal(statusObj.version, "0.4.3");
-    assert.ok(statusObj.ready_profiles.includes("gpt"));
-    assert.ok(statusObj.ready_profiles.includes("deepseek"));
-    assert.ok(!statusObj.ready_profiles.includes("gemini"));
+    const doctorRes = await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } });
+    const doctorText = doctorRes.result.content[0].text;
+    assert.ok(!doctorText.includes("secret-ds-value-must-never-leak"), "must never leak API keys");
+    const connected = JSON.parse(doctorText).connections.filter((c) => c.connected).map((c) => c.profile);
+    assert.deepEqual(connected, ["gpt", "deepseek"]);
 
     const routeRes = await mcp.rpc("tools/call", {
       name: "route_qa_task",
@@ -497,8 +494,8 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, coordinator_status, 
     assert.equal(readFileSync(outPath, "utf8").trim(), "OK:/deepseek/chat/completions:score findings");
 
     const askGptRes = await mcp.rpc("tools/call", {
-      name: "ask_gpt",
-      arguments: { prompt: "alias check" },
+      name: "ask_model",
+      arguments: { profile: "gpt", prompt: "alias check" },
     });
     const askGptObj = JSON.parse(askGptRes.result.content[0].text);
     assert.equal(askGptObj.profile, "gpt");
@@ -1036,10 +1033,8 @@ test("CLI presets pin read-only flags and dual review reports when only one fami
   assert.ok(CLI_PRESETS.claude.args.includes("--strict-mcp-config"));
   assert.equal(CLI_PRESETS.claude.args[CLI_PRESETS.claude.args.indexOf("--setting-sources") + 1], "user");
   assert.ok(CLI_PRESETS.claude.args.includes("--disable-slash-commands"));
-  assert.equal(CLI_PRESETS.claude.systemFlag, undefined);
   assert.ok(CLI_PRESETS.antigravity.args.includes("--disable-slash-commands"));
   assert.equal(CLI_PRESETS["gemini-cli"].args[CLI_PRESETS["gemini-cli"].args.indexOf("--approval-mode") + 1], "default");
-  assert.ok(CLI_PRESETS.opencode.args.includes("plan"));
   for (const preset of Object.values(CLI_PRESETS)) {
     assert.equal(preset.promptMode, "stdin");
     assert.ok(Array.isArray(preset.authProbe) && preset.authProbe.length > 0);
@@ -1203,7 +1198,7 @@ test("auth probes settle at their timeout, run at once, and a probe that cannot 
   }
 });
 
-test("CLI auth results are cached for routing and the doctor and refreshed by coordinator_status", async () => {
+test("CLI auth results are cached for routing and the doctor and refreshed by a status check", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-cache-")));
   const counter = join(dir, "probe-count");
   const signedIn = join(dir, "signed-in");
@@ -1228,7 +1223,7 @@ process.stdout.write("RAN");
   Object.assign(process.env, isolatedEnv(dir, { QA_COORDINATOR_CONFIG: cfgPath }));
   clearAuthCache();
   try {
-    assert.equal((await callTool("coordinator_status", {})).profiles.gpt.ready, true);
+    assert.equal((await status({ env: process.env })).profiles.gpt.ready, true);
     assert.equal(probes(), 1);
     await callTool("route_qa_task", { lane: "e2e-review" });
     await runDoctor({ env: process.env });
@@ -1237,11 +1232,11 @@ process.stdout.write("RAN");
     rmSync(signedIn);
     assert.deepEqual((await callTool("route_qa_task", { lane: "e2e-review" })).ready_profiles, ["gpt"]);
     assert.equal(probes(), 1);
-    assert.equal((await callTool("coordinator_status", {})).profiles.gpt.ready, false);
+    assert.equal((await status({ env: process.env })).profiles.gpt.ready, false);
     assert.equal(probes(), 2);
     assert.deepEqual((await callTool("route_qa_task", { lane: "e2e-review" })).ready_profiles, []);
     assert.equal(probes(), 2);
-    assert.equal((await callTool("coordinator_status", {})).profiles.gpt.ready, false);
+    assert.equal((await status({ env: process.env })).profiles.gpt.ready, false);
     assert.equal(probes(), 3);
 
     clearAuthCache();
@@ -1365,12 +1360,6 @@ setTimeout(() => process.stdout.write("SLOW_OK"), 300);
     const ceiling = await ask("slow", "s");
     assert.match(ceiling.error, /max_calls_per_process/);
     assert.doesNotMatch(ceiling.error, /run "s"/);
-
-    const st = JSON.parse((await mcp.rpc("tools/call", { name: "coordinator_status", arguments: { run_id: "p" } })).result.content[0].text);
-    assert.equal(st.calls_used, 1);
-    assert.equal(st.max_calls_per_run, 1);
-    assert.equal(st.process_calls_used, 3);
-    assert.equal(st.max_calls_per_process, 3);
   } finally {
     mcp.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1397,16 +1386,14 @@ test("a QA_COORDINATOR_CONFIG that names a missing file fails every tool with th
   const mcp = spawnMcpServer(isolatedEnv(dir, { QA_COORDINATOR_CONFIG: missing }));
   try {
     for (const [name, args] of [
-      ["coordinator_status", {}],
       ["route_qa_task", { lane: "e2e-review" }],
       ["ask_model", { profile: "gpt", prompt: "x" }],
-      ["ask_gpt", { prompt: "x" }],
     ]) {
       const res = await mcp.rpc("tools/call", { name, arguments: args });
       assert.equal(res.result.isError, true, name);
       assert.ok(res.result.content[0].text.includes(missing), `${name}: ${res.result.content[0].text}`);
     }
-    const doctor = JSON.parse((await mcp.rpc("tools/call", { name: "project_doctor", arguments: {} })).result.content[0].text);
+    const doctor = JSON.parse((await mcp.rpc("tools/call", { name: "project_doctor", arguments: { verbose: true } })).result.content[0].text);
     assert.equal(doctor.ok, false);
     const policy = doctor.checks.find((c) => c.id === "model-policy");
     assert.equal(policy.status, "missing");

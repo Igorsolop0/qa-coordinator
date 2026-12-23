@@ -60,7 +60,7 @@ A test that cannot fail proves nothing. Break the test on purpose and confirm it
 - Dev or test environments only, never prod. Never mutate product code, env files, config, or fixtures that create data or set auth (storage state, account fixtures, data builders).
 - Mutate the assertion that carries the intent wherever it lives. When it sits in a Page Object or helper, mutate that one line and run only the one spec under review. Name the helper in the report: the same edit would also break every other spec that imports it.
 - One mutation at a time. Usually one per independent assertion or step, **at most 4 per test**, riskiest first. Stop at 4 even when more candidates exist, and name the ones you left out.
-- Never `git checkout`, `restore`, `stash`, or `reset` to revert: the tree often holds uncommitted work, sometimes another agent's. Use `scripts/mutate.ts` (below). It restores the original bytes and prints `RESTORED`. On `RESTORE-FAILED`, stop.
+- Never `git checkout`, `restore`, `stash`, or `reset` to revert: the tree often holds uncommitted work, sometimes another agent's. Use `scripts/mutate.mjs` (below). It restores the original bytes and prints `RESTORED`. On `RESTORE-FAILED`, stop.
 - Preconditions: the project exists (`<run command> <spec> --list --project=<project>`) and the baseline run is green. If the baseline is red, run it once more. If it is red twice, record the first failing line and skip that test.
 - Live side effects: runs against a live environment may register real accounts or leave real data. Budget per test: 1 baseline plus the mutations, `--retries=0`, no whole-file runs, no re-runs for curiosity.
 
@@ -75,10 +75,10 @@ Prefer changing the input or the observable behaviour over rewriting the expecte
 
 **Run**
 
-From the folder that holds `playwright.config.ts`, one mutation per call (needs Bun):
+From the folder that holds `playwright.config.ts`, one mutation per call (needs Node 22 or newer):
 
 ```bash
-bun <skill-dir>/scripts/mutate.ts --file <file to mutate> --line <n> \
+node <skill-dir>/scripts/mutate.mjs --file <file to mutate> --line <n> \
   --old '<exact text>' --new '<replacement>' --spec <spec> --project <project> \
   --grep '<test tag or unique title>' --out <run id> \
   --cmd 'npx playwright test' --env <REPORTER_TOKEN>= --protect <fixtures dir> --protect <config dir>
@@ -86,8 +86,8 @@ bun <skill-dir>/scripts/mutate.ts --file <file to mutate> --line <n> \
 
 - **Timeout.** Give the shell tool a timeout longer than the project's test timeout plus setup (for a 240 s test timeout, use 600 s). A tool timeout or Ctrl+C sends a signal; the script then restores the file and prints `RESTORED (after SIGINT)`, but a hard kill (`SIGKILL`) cannot be caught. After a hard kill, compare the file with the printed `MUTATED` copy (`cmp <file> <MUTATED path>`). Copy `BACKUP` over the file only when they are byte-identical; if they differ, someone else changed the file, so do not overwrite it: stop and report `RESTORE-FAILED`.
 - **Selection.** `--grep` is taken literally (regex characters are escaped): a test-management tag in the title, a Playwright tag, or a unique title. The script lists the spec first and refuses (`NOOP`) unless it selects exactly one test in `--project`, so a mutation in a shared helper cannot be "killed" by a sibling test.
-- **Guards.** `--file` must be a relative source file; `.claude/`, `.env*`, `node_modules/`, `.git/` and every `--protect` prefix are refused. `--out` is a short id (letters, digits, dashes), new for every run: an existing `test-results/mut-<id>/` is refused, so a rerun never overwrites an earlier backup. The script also refuses (`REFUSED`) when the file still holds the mutation of an earlier hard-killed run; restore that run first. `--file` is checked by its real path too, so a symlink out of the folder is refused. Only one run per file at a time: a run holds `test-results/mutate-locks/<hash>.lock` until it restores the file, and a second run on the same file is refused. A hard kill or `RESTORE-FAILED` leaves the lock; delete it only after the file is restored. `--old` must occur exactly once on the line, overlapping matches included; `--new` is inserted literally.
-- **Run.** It saves the original to `test-results/mut-<run id>/original.<name>`, runs `--cmd` with the `--env` overrides, `--retries=0`, `--trace=off` and `--reporter=list,json`, and restores the file only while it still holds the mutation, so a concurrent edit is never overwritten. The full output is in `test-results/mut-<run id>/run.log`; the script prints the target test's own result and error from the JSON report.
+- **Guards.** `--file` must be a relative source file; `.claude/`, `.env*`, `node_modules/`, `.git/` and every `--protect` prefix are refused. `--out` is a short id (letters, digits, dashes), new for every run: an existing `.qa-mutate/mut-<id>/` is refused, so a rerun never overwrites an earlier backup. The script also refuses (`REFUSED`) when the file still holds the mutation of an earlier hard-killed run; restore that run first. `--file` is checked by its real path too, so a symlink out of the folder is refused. Only one run per file at a time: a run holds `.qa-mutate/locks/<hash>.lock` until it restores the file, and a second run on the same file is refused. A hard kill or `RESTORE-FAILED` leaves the lock; delete it only after the file is restored. `--old` must occur exactly once on the line, overlapping matches included; `--new` is inserted literally.
+- **Run.** It saves the original to `.qa-mutate/mut-<run id>/original.<name>.bak`, runs `--cmd` with the `--env` overrides, `--retries=0`, `--trace=off` and `--reporter=list,json`, and restores the file only while it still holds the mutation, so a concurrent edit is never overwritten. The full output is in `.qa-mutate/mut-<run id>/run.log`; the script prints the target test's own result and error from the JSON report.
 - **Baseline.** Run the same `<run command> <spec> -g '<grep>' --project=<project> --retries=0 --trace=off` by hand without a mutation. Projects with a setup dependency run setup first; the test count in that output includes it.
 
 **Classify.** Start from the script's `RESULT:` line, then read the printed error and its location, never just the exit code:
@@ -102,7 +102,7 @@ bun <skill-dir>/scripts/mutate.ts --file <file to mutate> --line <n> \
 
 **After the check**
 
-Delete only your own `test-results/mut-<run id>/` (it also holds the backup and the log). Traces from failed runs can contain bearer tokens, and other runs may own the rest of `test-results/`. Confirm that `git diff` for the files you mutated is unchanged from before the check.
+Delete only your own `.qa-mutate/mut-<run id>/` (it also holds the backup and the log). Traces from failed runs can contain bearer tokens, and other runs may own the rest of `.qa-mutate/`. Confirm that `git diff` for the files you mutated is unchanged from before the check.
 
 **Report**
 
@@ -121,6 +121,6 @@ This is a **behavioral** review. Don't nitpick formatting, variable naming, semi
 
 - `references/anti-patterns.md`: full catalog of patterns to flag, grouped Critical → Low, with mechanism and fix for each.
 - `references/output-template.md`: exact output structure.
-- `scripts/mutate.ts`: the single-line mutation runner for § Mutation check.
+- `scripts/mutate.mjs`: the single-line mutation runner for § Mutation check.
 
 Open both at the start of every review.

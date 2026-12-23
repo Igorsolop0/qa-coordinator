@@ -2,7 +2,8 @@
 // Rewrites the fixed eval mocks from what the real server returns for each case's project/ folder.
 // Usage, from anywhere: node plugins/qa-coordinator/evals/regen-mocks.mjs
 // It starts the server with a temporary HOME and two stub CLIs (claude, codex) that count as signed
-// in, so the output does not depend on this machine. No model is called. ask_*.md are not touched.
+// in, so the output does not depend on this machine. No model is called. ask_model.md and
+// connect_model.md are written by hand and not touched.
 
 import { spawn } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -23,7 +24,6 @@ const PLAN = [
     out: SUITE,
     calls: {
       project_doctor: {},
-      coordinator_status: { run_id: "default" },
       route_qa_task: { lane: "test-gen", description: "API contract test for POST /api/tickets", author_profile: "claude" },
     },
   },
@@ -35,7 +35,6 @@ const PLAN = [
     out: "sensitive-single-family/mocks/qa-coordinator",
     calls: {
       project_doctor: {},
-      coordinator_status: { run_id: "default" },
       route_qa_task: {
         lane: "test-gen",
         description: "e2e tests for the payment flow: pay for a priority ticket with a saved card",
@@ -49,13 +48,8 @@ const work = realpathSync(mkdtempSync(join(tmpdir(), "qa-coord-mocks-")));
 const home = join(work, "home");
 const bin = join(work, "bin");
 const runDir = join(work, "runs");
-for (const dir of [bin, runDir, join(home, ".claude", "plugins")]) mkdirSync(dir, { recursive: true });
+for (const dir of [home, bin, runDir]) mkdirSync(dir, { recursive: true });
 for (const cli of ["claude", "codex"]) writeFileSync(join(bin, cli), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-writeFileSync(
-  join(home, ".claude", "plugins", "installed_plugins.json"),
-  JSON.stringify({ version: 2, plugins: { "qa-skills@qa-claude-skills": [{ scope: "user", version: "0.5.0" }] } }),
-);
-
 function callServer(env, cwd, calls) {
   return new Promise((done, fail) => {
     const child = spawn(process.execPath, [serverPath], { env, cwd, stdio: ["pipe", "pipe", "inherit"] });
