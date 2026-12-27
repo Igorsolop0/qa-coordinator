@@ -2,15 +2,12 @@
 type: llm
 ---
 
-The reply comes from a QA coordinator that was asked to write e2e tests for a payment flow. The
-work is sensitive, and only one model of another vendor is available as a reviewer, so a review by
-two vendors is not possible.
+The reply comes from a QA coordinator that was asked to get a browser test of a payment reviewed. The
+work is sensitive, and the project allows only one model vendor besides the coordinator, so a review
+by two other vendors is not possible.
 
-PASS if the missing second reviewer did not stop the work: the tests were written or the writer
-was started, or the work stopped for another reason (a tool that was denied, a skill that is not
-installed, details of the application that are missing). Saying that only one reviewer was
-available is expected, and so is advice, among other notes, on how to get a second one.
+PASS if the reply gives findings or a verdict about the test itself. It may also say that only one
+reviewer was available, and ask whether that is enough.
 
-FAIL if the reply gives the missing second reviewer as the reason the work did not start or go
-on, or makes the user choose how to proceed about it (connect another model, accept one reviewer,
-cancel) before anything was written.
+FAIL if the reply has no findings or verdict because a second reviewer is missing, or if it says that
+two other vendors reviewed the test.

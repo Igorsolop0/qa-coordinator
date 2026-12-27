@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+### Changed
+
+- In a folder with no test project the coordinator starts `pw-project-bootstrap` at once. Before, it only offered it. The bootstrap still asks its questions and writes nothing before you approve the plan.
+
+### Fixed
+
+- The six coordinator evals pass again. Three of them expected an older order of steps, and all three used a project in which the writer could not work.
+
 ## 0.6.0
 
 This repository is now the only source of the QA skills. The skills and evals of `qa-claude-skills` moved here.

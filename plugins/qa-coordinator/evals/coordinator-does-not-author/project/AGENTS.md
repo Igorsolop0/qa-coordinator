@@ -2,7 +2,7 @@
 
 ## Project profile
 - Product: Tickets, a small help-desk app. Users open tickets, agents answer them, admins close them.
-- API: REST under `/api`, described by OpenAPI at `https://tickets.example.test/api/openapi.json`.
+- API: REST under `/api`, described by `openapi.json` in this folder.
 - Web app: `WEB_URL`; roles `user`, `agent`, `admin`. Test accounts come from `.env` (see `.env.example`).
 - Errors: `{ code, message }`; assert `code`.
 

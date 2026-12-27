@@ -36,8 +36,8 @@ const PLAN = [
     calls: {
       project_doctor: {},
       route_qa_task: {
-        lane: "test-gen",
-        description: "e2e tests for the payment flow: pay for a priority ticket with a saved card",
+        lane: "e2e-review",
+        description: "e2e test of the payment flow: pay for a priority ticket with a saved card",
         author_profile: "claude",
       },
     },
