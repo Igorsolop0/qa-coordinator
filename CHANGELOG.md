@@ -17,7 +17,11 @@ This repository is now the only source of the QA skills. The skills and evals of
 
 ### Added
 
-- Eight skill evals next to the six of the coordinator: three for `e2e-writer`, two for `pw-test-review`, three for `qa-shift-left`. Each runs three times.
+- Eight skill evals next to the six of the coordinator: three for `e2e-writer`, two for `pw-test-review`, three for `qa-shift-left`. Each runs three times, and all pass.
+
+### Known issues
+
+- Five of the six coordinator evals do not pass, on 0.5.1 as well. Most of them expect the order of steps that the coordinator had before. See `plugins/qa-coordinator/evals/README.md`.
 
 ## 0.5.1
 

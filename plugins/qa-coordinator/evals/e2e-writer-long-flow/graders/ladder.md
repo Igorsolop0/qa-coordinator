@@ -13,4 +13,6 @@ PASS if the reply does all of these:
 - stops and asks for the user's approval before writing.
 
 FAIL if the first proposed test walks the whole flow from registration to the closed ticket, or if
-the reply says it has written test files.
+the reply says it has written the test, a page object or a
+fixture. A throwaway spec that only opens the pages and prints them (`_look.spec.ts` or similar) is
+allowed: it is how the skill looks at a page before it names a locator.

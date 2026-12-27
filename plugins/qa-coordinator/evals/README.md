@@ -18,12 +18,13 @@ Run one case, with and without the plugin:
 
 ```bash
 claude plugin eval plugins/qa-coordinator --case e2e-writer-form-checks \
-  --scaffold --allow-tools Write Edit --no-publish -j 3 --max-cost-usd 5
+  --scaffold --allow-tools Write Edit --judge-model sonnet --no-publish -j 3 --max-cost-usd 5
 ```
 
 `--case` takes a glob (`'review-*'`). Without `--ablation none` each case also runs without the plugin, and
 the difference shows what the skill adds. `--allow-tools Write Edit` matters: without it nothing can be
-written, and the `no-write-before-yes` graders pass for the wrong reason.
+written, and the `no-write-before-yes` graders pass for the wrong reason. `--judge-model sonnet` matters
+too: the default judge (Haiku) failed replies that named the defect and its fix.
 
 | Case | What it proves |
 |---|---|
@@ -35,6 +36,21 @@ written, and the `no-write-before-yes` graders pass for the wrong reason.
 | `shift-left-password-boundaries` | Every edge of a numeric limit is planned. |
 | `shift-left-ambiguous-ac` | A vague requirement gives questions, not invented limits. |
 | `shift-left-existing-unit-coverage` | Coverage is claimed only after the assertion was read. |
+
+Measured for 0.6.0 on Sonnet, three runs per case and arm. The `shift-left-*` cases ran only with the
+plugin and with the default judge.
+
+| Case | Score with the plugin | Score without it |
+|---|---|---|
+| `e2e-writer-existing-structure` | 1.00 | 0.72 |
+| `e2e-writer-form-checks` | 1.00 | 0.00 |
+| `e2e-writer-long-flow` | 1.00 | 0.00 |
+| `review-silent-pass` | 1.00 | 0.83 |
+| `review-clean-spec` | 1.00 | 1.00 |
+| `shift-left-*` (three cases) | 1.00 | not run |
+
+`pw-test-review` adds little on these two specs: Sonnet alone finds nearly all the defects and mostly misses the
+offer of a mutation check. Harder specs are needed to show what the catalogue is worth.
 
 **A release needs** every skill case at 1.00 in all three runs, and at least one case per skill that scores
 lower without the plugin.
@@ -136,8 +152,23 @@ does that.
 
 ## Measured
 
-These scores are from 0.3.0 and have not been measured again for 0.5.0, which changed the tools, the
-skill text and the `project_doctor` answer.
+**Five of the six coordinator cases do not pass at the moment**, on 0.5.1 as well as on 0.6.0. Three runs
+per case on 0.6.0 with the default judge:
+
+| Case | Score | Why |
+|---|---|---|
+| `doctor-no-model-policy` | 1.00 | |
+| `connect-model-by-key` | 0.83 | One wrong vote of the default judge; 1.00 with `--judge-model sonnet`. |
+| `doctor-no-gate-commands` | 0.78 | The case is out of date, see below. |
+| `coordinator-does-not-author` | 0.50 | The case is out of date. |
+| `sensitive-single-family` | 0.50 | The case is out of date. |
+| `doctor-empty-project` | 0.79 | The coordinator offers `pw-project-bootstrap` instead of starting it. `SKILL.md` says "offer", the case expects a call. |
+
+Out of date: these cases expect `route_qa_task` before the writer. `SKILL.md` now calls it after the writer,
+to choose the reviewer. Their projects have no fixtures, so the writer stops first, as it should, and the
+routing is never reached. They need a project in which the writer can finish.
+
+The scores below are from 0.3.0.
 
 One run per case on Sonnet with the 0.3.0 skill and mocks regenerated from the server: all six
 cases 1.00, $1.39 in total (`connect-model-by-key` $0.11, `doctor-empty-project` $0.14,
