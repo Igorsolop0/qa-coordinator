@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0
+
+This repository is now the only source of the QA skills. The skills and evals of `qa-claude-skills` moved here.
+
+### Changed
+
+- All bundled skills carry the plain-language text of `qa-claude-skills` 0.6.0. What this plugin had changed on its own stays: `mutate.mjs` on Node and `.qa-mutate/`.
+- `e2e-writer` keeps its budget of one or two browser tests when the user lists many checks of one screen. The other checks are listed under the table with the level that proves them. The eval `e2e-writer-form-checks` found this: the skill proposed all eight checks as browser tests.
+- `e2e-writer` proposes the first short test of a long flow even when the request says "one test for the whole flow". The user decides after seeing the split. The eval `e2e-writer-long-flow` found this when it ran three times instead of once.
+- `pw-failure-triage` starts its collector with `npx -y bun`, so Bun does not have to be installed.
+
+### Fixed
+
+- The frontmatter of `pw-test-review` was not valid YAML, so the `skills` CLI skipped the skill. A test now checks the frontmatter of every skill.
+
+### Added
+
+- Eight skill evals next to the six of the coordinator: three for `e2e-writer`, two for `pw-test-review`, three for `qa-shift-left`. Each runs three times.
+
 ## 0.5.1
 
 ### Changed

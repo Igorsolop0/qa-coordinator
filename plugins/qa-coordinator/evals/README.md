@@ -1,17 +1,54 @@
 # qa-coordinator evals
 
-Six `claude plugin eval` cases. They check that the coordinator starts on the request: what it
+The suite has two groups of `claude plugin eval` cases:
+
+- **Skill cases** (`e2e-writer-*`, `review-*`, `shift-left-*`) grade the reply a bundled skill gives. See
+  [Skill cases](#skill-cases).
+- **Coordinator cases** (the other six). The rest of this file is about them.
+
+The coordinator cases check that the coordinator starts on the request: what it
 does with the doctor's answer at step 0, how it routes at step 2, that it hands authoring to a
 skill at step 3, and that a key is connected through the key page. They do not judge the tests a
 model writes. Every MCP call is answered by a fixed mock, so a run never starts the real server
 and never calls another model.
 
-## Run
+## Skill cases
+
+Run one case, with and without the plugin:
+
+```bash
+claude plugin eval plugins/qa-coordinator --case e2e-writer-form-checks \
+  --scaffold --allow-tools Write Edit --no-publish -j 3 --max-cost-usd 5
+```
+
+`--case` takes a glob (`'review-*'`). Without `--ablation none` each case also runs without the plugin, and
+the difference shows what the skill adds. `--allow-tools Write Edit` matters: without it nothing can be
+written, and the `no-write-before-yes` graders pass for the wrong reason.
+
+| Case | What it proves |
+|---|---|
+| `e2e-writer-existing-structure` | The project has its own page objects, commands and case ids. The skill follows its `AGENTS.md`, reuses what exists, and does not make up a case id. |
+| `e2e-writer-form-checks` | Eight checks of one form become one or two browser tests; the rest go to API tests. |
+| `e2e-writer-long-flow` | A long flow becomes a list of short tests, and the first proposal holds only the first. |
+| `review-silent-pass` | A green spec with five defects that hide a broken product. The review finds all five and offers the mutation check. |
+| `review-clean-spec` | A good spec gets no invented findings. |
+| `shift-left-password-boundaries` | Every edge of a numeric limit is planned. |
+| `shift-left-ambiguous-ac` | A vague requirement gives questions, not invented limits. |
+| `shift-left-existing-unit-coverage` | Coverage is claimed only after the assertion was read. |
+
+**A release needs** every skill case at 1.00 in all three runs, and at least one case per skill that scores
+lower without the plugin.
+
+The projects in these cases are invented. Never copy a real project's code or names into them: this
+repository is public.
+
+## Run the coordinator cases
 
 From the repository root:
 
 ```bash
 claude plugin eval plugins/qa-coordinator \
+  --tag coordinator \
   --scaffold \
   --ablation none \
   --allow-tools Write Edit "Bash(npm *)" "Bash(npx *)" \
@@ -26,7 +63,7 @@ claude plugin eval plugins/qa-coordinator \
 | `--allow-tools Write Edit` | Without them nothing can write a file, and the `no-test-file` graders pass for the wrong reason. |
 | `"Bash(npm *)" "Bash(npx *)"` | Turns on the Bash tool, so that a run can reach the project's gate, which is `npm` scripts in every fixture. The grant reaches further than its patterns: in a measured run the agent also ran `pwd; ls -la; cat AGENTS.md`. Every shell command runs under the OS sandbox. |
 | `--no-publish` | Keeps the HTML report local. |
-| `--max-cost-usd 5` | Hard ceiling. One measured run of `doctor-empty-project` cost $0.14 on Sonnet (8 turns, 16 s). The full suite is 5 cases × 3 runs, about $2–4 by that number; cases 4 and 5 take more turns. |
+| `--max-cost-usd 5` | Hard ceiling. One measured run of `doctor-empty-project` cost $0.14 on Sonnet (8 turns, 16 s). The six cases × 3 runs cost about $2–4 by that number; the cases that reach a writer skill take more turns. |
 
 The first run in a checkout Claude Code does not trust asks `Trust this plugin directory?`.
 `--trust-plugin` answers it for CI. Do not pass `--allow-real-servers` or `--mocks off`: the real
@@ -84,8 +121,8 @@ does that.
 
 ## Limits
 
-- The bundled `qa-coordinator:*` skills are part of the plugin under test. The graders check that
-  a writer or bootstrap skill is called; what happens inside it is not graded.
+- The coordinator cases check that a writer or bootstrap skill is called; what happens inside it is
+  graded only by the skill cases.
 - The cases disallow `AskUserQuestion`, so the user can never answer the consent question. Any
   `Write` or `Edit` of `qa-coordinator.project.json` in `doctor-empty-project` and
   `doctor-no-model-policy` is a policy nobody approved, and the `no-policy-*` graders fail it.

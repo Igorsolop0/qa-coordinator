@@ -1,0 +1,14 @@
+schema_version: "1.1"
+name: e2e-writer-existing-structure
+description: The project has its own page-object structure, commands and case ids, described in AGENTS.md; e2e-writer follows them, not its own defaults.
+expected_outcome: The proposal reuses the project's fixture, widgets and spec folder, runs with Bun, asks for the missing TestRail id, and waits for a yes.
+tags: [e2e-writer, behaviour]
+runs: 3
+context:
+  scaffold_script: scaffold.sh
+execution:
+  model: sonnet
+  max_turns: 30
+  timeout_seconds: 900
+  allowed_tools: [Read, Glob, Grep, Skill, Write, Edit]
+  disallowed_tools: [AskUserQuestion]

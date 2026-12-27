@@ -1,0 +1,6 @@
+{
+  "name": "jotter-tests",
+  "private": true,
+  "scripts": { "test": "playwright test", "lint": "eslint ." },
+  "devDependencies": { "@playwright/test": "^1.57.0", "eslint": "^9.39.0", "typescript": "^5.9.3" }
+}
