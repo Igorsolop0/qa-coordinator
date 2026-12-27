@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.2
+
+### Changed
+
+- The descriptions of the seven skills are in plain language. Every English trigger phrase stays, and so do the two Ukrainian ones of `pw-failure-triage`.
+- `qa-shift-left` gives the reason for the test level of unit scenarios too, also when the plan has a separate table per level.
+- The eval prompts, graders and sample projects are in English.
+
+### Added
+
+- `SKILLS.md`: what each skill does, the project structure they build, and how `AGENTS.md` fits them to a project.
+
 ## 0.6.1
 
 ### Changed

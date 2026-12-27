@@ -1,12 +1,12 @@
 ---
 name: qa-shift-left
 description: |
-  Designs a test plan before (or right after) implementation: a GitHub issue, a spec or change
-  document (design doc, PRD, ADR-style change folder), or pasted requirements.
-  Applies the Burger method layer by layer, scores acceptance criteria, picks test design techniques,
-  reads what is already covered by developer unit tests, and assigns every remaining scenario a level
-  (unit / component / API contract / mocked E2E / live E2E) with an owner, a budget for live specs, and
-  a handoff into the test locations the project already uses.
+  Designs a test plan before implementation, or right after it. The input is a GitHub issue, a spec
+  or change document (design doc, PRD, ADR-style change folder), or pasted requirements. Works
+  through the layers of the Burger method: scores the acceptance criteria, picks test design
+  techniques, and reads what the developer's unit tests already cover. Gives every remaining
+  scenario a level (unit / component / API contract / mocked E2E / live E2E), an owner and a place
+  in the test folders the project already uses, and limits the number of live specs.
   Trigger: "plan tests for", "shift left", "design test cases", "what should we test",
   "test plan for issue #NNN", "QA analysis of this change", "which level should this test live at",
   "review acceptance criteria", "what to automate", "harvest deferred cases".
@@ -88,7 +88,7 @@ Details and fallbacks: [references/handoff.md](references/handoff.md).
 7. **Burger layers 1–5**: framing, testing types, techniques, principles and risk, scenario set.
 8. **Access-profile expansion**: for each scenario, which profiles it applies to. A response that only differs per profile is an API contract test, not a duplicated UI test.
 9. **Coverage ladder**: per AC, what is already proven at each level and by which test (`path:line`, assertion read); missing lower coverage becomes a developer recommendation, not an upper-level test.
-10. **Level assignment** with a mandatory `rationale_for_level`, then the budget check: live-spec limit and the challenge phase ([methodology/test-budget.md](methodology/test-budget.md)).
+10. **Level assignment** with a mandatory `rationale_for_level`, also for unit and component scenarios. When a table holds one level only, one sentence above it may give the reason for the whole group. Then the budget check: live-spec limit and the challenge phase ([methodology/test-budget.md](methodology/test-budget.md)).
 11. **Coverage check**: every AC has a `must` scenario, or it is flagged. Then fill the traceability table: every condition has a scenario id or a cited test.
 12. **Verdict**: `ready_to_implement`, `needs_refinement`, `partial`, or `blocked`, with rationale.
 13. **Output**: JSON artifact plus the Markdown summary; then the handoff table in [references/handoff.md](references/handoff.md) says which destination each scenario belongs to.
