@@ -454,7 +454,7 @@ test("MCP JSON-RPC stdio lifecycle: initialize, tools/list, project_doctor, rout
   try {
     const init = await mcp.rpc("initialize", { protocolVersion: "1999-01-01" });
     assert.equal(init.result.serverInfo.name, "qa-coordinator");
-    assert.equal(init.result.serverInfo.version, "0.5.1");
+    assert.equal(init.result.serverInfo.version, "0.6.0");
     assert.equal(init.result.protocolVersion, "2025-06-18");
 
     const ping = await mcp.rpc("ping");
