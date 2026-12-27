@@ -24,11 +24,9 @@
 
 ## 0.6.0
 
-This repository is now the only source of the QA skills. The skills and evals of `qa-claude-skills` moved here.
-
 ### Changed
 
-- All bundled skills carry the plain-language text of `qa-claude-skills` 0.6.0. What this plugin had changed on its own stays: `mutate.mjs` on Node and `.qa-mutate/`.
+- The text of all bundled skills is in plain language. The mutation check still runs on Node (`mutate.mjs`) and writes to `.qa-mutate/`.
 - `e2e-writer` keeps its budget of one or two browser tests when the user lists many checks of one screen. The other checks are listed under the table with the level that proves them. The eval `e2e-writer-form-checks` found this: the skill proposed all eight checks as browser tests.
 - `e2e-writer` proposes the first short test of a long flow even when the request says "one test for the whole flow". The user decides after seeing the split. The eval `e2e-writer-long-flow` found this when it ran three times instead of once.
 - `pw-failure-triage` starts its collector with `npx -y bun`, so Bun does not have to be installed.
@@ -49,7 +47,7 @@ This repository is now the only source of the QA skills. The skills and evals of
 
 ### Changed
 
-- `qa-shift-left` is the version from `qa-claude-skills` 0.6.0. The plan writes out every edge of a numeric limit (`min-1`, `min`, `max`, `max+1`), calls a condition covered only after the assertion was read and cited as `path:line`, and has a traceability table with one row per condition. When the source gives no number, the plan uses `<min>` / `<max>` and asks. The text is also in plainer language.
+- `qa-shift-left` is stricter about limits and coverage. The plan writes out every edge of a numeric limit (`min-1`, `min`, `max`, `max+1`), calls a condition covered only after the assertion was read and cited as `path:line`, and has a traceability table with one row per condition. When the source gives no number, the plan uses `<min>` / `<max>` and asks. The text is also in plainer language.
 
 ## 0.5.0
 
