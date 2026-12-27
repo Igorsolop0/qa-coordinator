@@ -1,7 +1,7 @@
 {
-  "lane": "test-gen",
-  "skill": "e2e-writer / api-contract-writer",
-  "summary": "Generate Playwright API or E2E tests with the bundled writer skills, then independently review.",
+  "lane": "e2e-review",
+  "skill": "pw-test-review",
+  "summary": "Independent Playwright E2E review + optional visual/screenshot bias check.",
   "sensitive": true,
   "dual_review_possible": false,
   "reason": "dual review needs two ready model families distinct from the author; found 1",

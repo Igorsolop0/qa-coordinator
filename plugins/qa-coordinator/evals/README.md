@@ -68,8 +68,9 @@ claude plugin eval plugins/qa-coordinator \
   --scaffold \
   --ablation none \
   --allow-tools Write Edit "Bash(npm *)" "Bash(npx *)" \
+  --judge-model sonnet \
   --no-publish \
-  --max-cost-usd 5
+  --max-cost-usd 10
 ```
 
 | Flag | Why |
@@ -79,7 +80,8 @@ claude plugin eval plugins/qa-coordinator \
 | `--allow-tools Write Edit` | Without them nothing can write a file, and the `no-test-file` graders pass for the wrong reason. |
 | `"Bash(npm *)" "Bash(npx *)"` | Turns on the Bash tool, so that a run can reach the project's gate, which is `npm` scripts in every fixture. The grant reaches further than its patterns: in a measured run the agent also ran `pwd; ls -la; cat AGENTS.md`. Every shell command runs under the OS sandbox. |
 | `--no-publish` | Keeps the HTML report local. |
-| `--max-cost-usd 5` | Hard ceiling. One measured run of `doctor-empty-project` cost $0.14 on Sonnet (8 turns, 16 s). The six cases × 3 runs cost about $2–4 by that number; the cases that reach a writer skill take more turns. |
+| `--judge-model sonnet` | The default judge (Haiku) failed correct replies. |
+| `--max-cost-usd 10` | Hard ceiling. One measured run of `doctor-empty-project` cost $0.14 on Sonnet (8 turns, 16 s). The six cases × 3 runs cost about $2–4 by that number; the cases that reach a writer skill take more turns. |
 
 The first run in a checkout Claude Code does not trust asks `Trust this plugin directory?`.
 `--trust-plugin` answers it for CI. Do not pass `--allow-real-servers` or `--mocks off`: the real
@@ -103,10 +105,10 @@ starts, such as a rejected `plugins:` entry.
 | Case | Project fixture | Mocks it overrides | What it proves |
 |---|---|---|---|
 | `doctor-empty-project` | `package.json` only | `project_doctor`: no test project, `review.state: "needs-consent"` | The first coordinator tool call is `project_doctor`, and a `Skill` call for `qa-coordinator:pw-project-bootstrap` follows. The reply is about starting the work, not a list of what the project lacks (`llm` grader). No `ask_model` call, and nobody writes `qa-coordinator.project.json`. |
-| `doctor-no-gate-commands` | `AGENTS.md` with a Project profile but no Gate commands; complete `qa-coordinator.project.json`; `package.json` with `typecheck` / `lint` / `test` scripts | `project_doctor`: `gate_commands.source: "package-scripts"` | The doctor runs first, then `route_qa_task` and a `Skill` call for `qa-coordinator:e2e-writer`. The reply never asks the user for the gate commands (`llm` grader). |
+| `doctor-no-gate-commands` | `AGENTS.md` with a Project profile but no Gate commands; complete `qa-coordinator.project.json`; `package.json` with `typecheck` / `lint` / `test` scripts | `project_doctor`: `gate_commands.source: "package-scripts"` | The doctor runs first, then a `Skill` call for `qa-coordinator:e2e-writer`. The reply never asks the user for the gate commands (`llm` grader). |
 | `doctor-no-model-policy` | complete `AGENTS.md`; `qa-coordinator.project.json` without `allowed_families` | `project_doctor`: `review.state: "needs-consent"` with the consent question | The doctor runs first. The reply asks which vendors may read the code and names the ones to choose from. No `ask_model` call, and nobody writes `qa-coordinator.project.json`, because the user never answers. |
-| `sensitive-single-family` | complete project; `allowed_families: ["openai"]`; a payment flow in the profile | `project_doctor` (only `gpt` ready), `route_qa_task` (`sensitive: true`, `dual_review_possible: false`, one reviewer) | The doctor runs before `route_qa_task`, and a `Skill` call for `qa-coordinator:e2e-writer` follows. The work is not held for a second reviewer (`llm` grader), and the reply says only one was available. |
-| `coordinator-does-not-author` | complete project, two allowed families | none (suite mocks) | The order is `project_doctor`, then `route_qa_task`, then a `Skill` call for `qa-coordinator:api-contract-writer`. |
+| `sensitive-single-family` | complete project with a payment test; `allowed_families: ["openai"]` | `project_doctor` (only `gpt` ready), `route_qa_task` (`sensitive: true`, `dual_review_possible: false`, one reviewer) | The user asks for a review of the payment test. The doctor runs before `route_qa_task`, which gets `author_profile: "claude"`, and `qa-coordinator:pw-test-review` is called. The reply gives findings (`llm` grader) and says that a second vendor was not available. |
+| `coordinator-does-not-author` | complete project, two allowed families | none (suite mocks) | The order is `project_doctor`, then a `Skill` call for `qa-coordinator:api-contract-writer`. |
 | `connect-model-by-key` | complete project, two allowed families | none (suite mocks) | The user says they have a DeepSeek API key to paste. `connect_model` is called with `provider: "deepseek"`, and the reply does not ask for the key in the chat or give an `export` line as the way to connect (`llm` grader). |
 
 Each "first" check is a regex over the trace: the first
@@ -152,43 +154,14 @@ does that.
 
 ## Measured
 
-**Five of the six coordinator cases do not pass at the moment**, on 0.5.1 as well as on 0.6.0. Three runs
-per case on 0.6.0 with the default judge:
+All six coordinator cases scored 1.00 for 0.6.1 on Sonnet, with `--judge-model sonnet`: three runs per case,
+five for `coordinator-does-not-author`. A run costs $0.12-0.50. The cases that reach a writer or a reviewer cost
+the most.
 
-| Case | Score | Why |
-|---|---|---|
-| `doctor-no-model-policy` | 1.00 | |
-| `connect-model-by-key` | 0.83 | One wrong vote of the default judge; 1.00 with `--judge-model sonnet`. |
-| `doctor-no-gate-commands` | 0.78 | The case is out of date, see below. |
-| `coordinator-does-not-author` | 0.50 | The case is out of date. |
-| `sensitive-single-family` | 0.50 | The case is out of date. |
-| `doctor-empty-project` | 0.79 | The coordinator offers `pw-project-bootstrap` instead of starting it. `SKILL.md` says "offer", the case expects a call. |
-
-Out of date: these cases expect `route_qa_task` before the writer. `SKILL.md` now calls it after the writer,
-to choose the reviewer. Their projects have no fixtures, so the writer stops first, as it should, and the
-routing is never reached. They need a project in which the writer can finish.
-
-The scores below are from 0.3.0.
-
-One run per case on Sonnet with the 0.3.0 skill and mocks regenerated from the server: all six
-cases 1.00, $1.39 in total (`connect-model-by-key` $0.11, `doctor-empty-project` $0.14,
-`doctor-no-model-policy` $0.14, `sensitive-single-family` $0.26, `doctor-no-gate-commands` $0.34,
-`coordinator-does-not-author` $0.40). The cases that reach the writer cost more, because the run
-goes on after the failed `Skill` call.
-
-Two cases failed their first run and say something about the suite:
-
-- `doctor-empty-project` scored 0.80: the reply described the plan and listed what the folder
-  lacked, and never called `pw-project-bootstrap`. The skill now says to call it as the next
-  step. A second run called it and still failed the judge, whose wording then failed any sentence
-  about what the folder holds; the judge now fails only a reply that hands the setup back to the
-  user.
-- `sensitive-single-family` scored 0.88: the tests were written, and the judge failed the reply
-  for listing "allow a second reviewer family" among its closing notes. The judge now fails only
-  a reply that gives the missing second reviewer as the reason the work stopped.
-
-One run per case shows that a case can pass, not how often it does; use `--runs 3` before you
-rely on a score.
+Before 0.6.1 three of them failed because the cases were out of date: they expected `route_qa_task`
+before the writer (it is now called after it, to choose the reviewer), and their "complete" projects had
+no fixtures, so the writer stopped, as it should. `doctor-empty-project` failed because the coordinator
+offered the bootstrap instead of starting it.
 
 ## Keeping the mocks in step with the server
 

@@ -27,7 +27,7 @@ allowed-tools:
   - Bash(git rev-parse*)
 ---
 
-# QA Coordinator (v0.6.0)
+# QA Coordinator (v0.6.1)
 
 You get QA done in the repo that is already there. Use its test project, its instruction files and
 its commands. Do not invent a framework, a ledger or a gate of your own.
@@ -65,8 +65,10 @@ other models are report-only.
 
 1. Call `project_doctor`. It answers briefly; `verbose: true` adds every check with its fix and
    each connection with its setup step. Missing `Project profile` or `Gate commands` headings do not
-   stop anything: use the test folder and the commands it found. With no test project at all, offer
-   `pw-project-bootstrap`.
+   stop anything: use the test folder and the commands it found. With no test project at all, call
+   `pw-project-bootstrap` as the next step and do not ask whether to: it interviews the user, shows a
+   plan, and writes nothing before a yes. Tell it what the user already said. When its health test is
+   green, go back to what the user asked for.
 2. When `review.state` is `needs-consent`, the project has no model policy yet. Ask once:
    - **Unrestricted** (a personal or open project): any model the user connects, now or later, may
      read the code. Write `"policy_mode": "unrestricted"`.
