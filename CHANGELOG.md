@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+### Changed
+
+- `qa-shift-left` is the version from `qa-claude-skills` 0.6.0. The plan writes out every edge of a numeric limit (`min-1`, `min`, `max`, `max+1`), calls a condition covered only after the assertion was read and cited as `path:line`, and has a traceability table with one row per condition. When the source gives no number, the plan uses `<min>` / `<max>` and asks. The text is also in plainer language.
+
 ## 0.5.0
 
 ### Breaking

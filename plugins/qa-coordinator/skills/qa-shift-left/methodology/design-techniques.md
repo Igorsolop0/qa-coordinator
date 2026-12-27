@@ -1,7 +1,7 @@
 # Test Design Techniques
 
-Layer 3 of the Burger method. Pick the techniques that fit the feature shape and say what slice each
-one cuts. A technique named without its concrete slice is decoration. Delete it.
+Layer 3 of the Burger method. Pick the techniques that fit the feature shape and say what each
+one covers. Delete a technique you cannot tie to a concrete input, state or path.
 
 ## Specification-based (black box)
 
@@ -18,10 +18,25 @@ representative per class, valid and invalid.
 
 Test the edges of each partition: the limit itself, one step below, one step above.
 
+A closed range `min..max` has four edges, and the plan lists all four with their outcomes:
+
+| Edge | Value | Expected |
+| --- | --- | --- |
+| below the minimum | `min-1` | rejected |
+| minimum | `min` | accepted |
+| maximum | `max` | accepted |
+| above the maximum | `max+1` | rejected |
+
+- An exclusive limit moves the edge: for "less than 20", 19 is accepted and 20 is rejected.
+- A one-sided limit has two edges. Say that the other side has no limit, and ask if it should.
+- One parametrized test may hold all the edges, as long as the plan writes out each value with its outcome.
+- No number in the source means no edges yet. Record an open question and use `<min>` / `<max>`.
+
 - Use when: ranges, limits, timers, counters, page sizes, string lengths, expiry.
 - Example: password `5 / 6 / 20 / 21` characters against a rule of 6–20;
-  coupon countdown at `T-1s`, `T`, `T+1s`; slider with `0 / 1 / max` cards.
-- Pitfall: testing only the middle of a range proves nearly nothing; the defect lives at the edge.
+  coupon countdown at `T-1s`, `T`, `T+1s`; slider with `0 / 1 / max / max+1` cards.
+- Pitfall: testing only the middle of a range. Range defects are usually at the edges.
+- Pitfall: testing the lower limit and forgetting the upper one. The two limits are separate conditions in the code.
 
 ### Decision table
 
@@ -42,7 +57,7 @@ Model states and the events that move between them; test valid transitions, then
 
 ### Pairwise / combinatorial
 
-When the full matrix explodes (viewport × locale × variant × profile), cover all pairs instead of all
+When the full matrix is too large (viewport × locale × variant × profile), cover all pairs instead of all
 combinations.
 
 - Use when: three or more independent dimensions with several values each.
