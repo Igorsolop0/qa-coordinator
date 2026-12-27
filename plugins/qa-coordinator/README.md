@@ -2,9 +2,9 @@
 
 Multi-model QA coordinator plugin and zero-dependency local stdio MCP server for Claude Code.
 
-Bundles seven Playwright API and E2E skills (`qa-coordinator:*`), so it is the only plugin you install. Ask for the work, for example `/qa-coordinator what's not covered?`: a bundled skill writes, a model of another vendor reviews through this server when your project allows one, and the project's own checks decide. Nothing about the project's documentation stops a run; the coordinator asks one question once, which vendors may read the project's code, before the first review.
+Bundles seven Playwright API and E2E skills ([what each one does](./SKILLS.md), `qa-coordinator:*`), so it is the only plugin you install. Ask for the work, for example `/qa-coordinator what's not covered?`: a bundled skill writes, a model of another vendor reviews through this server when your project allows one, and the project's own checks decide. Nothing about the project's documentation stops a run; the coordinator asks one question once, which vendors may read the project's code, before the first review.
 
-## Features (v0.6.1)
+## Features (v0.6.2)
 
 - **Starts on the request:** `project_doctor` finds the test folder, the gate commands (a `Gate commands` or `Checks` section, or the lint, typecheck and test scripts of `package.json`) and who can review. Only a configuration that cannot be read stops a run.
 - **Connect a model by pasting a key:** say "I have an API key" and `connect_model` opens a page on your computer. The key goes to a file only you can read, never through the chat, the provider is asked whether it accepts it, and the profile works at once with no restart. Any OpenAI-compatible provider can be added the same way.

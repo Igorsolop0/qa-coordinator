@@ -1,1 +1,1 @@
-Покрий логін браузерними тестами: правильний пароль, неправильний пароль, незареєстрований email, порожній email, email без @, порожній пароль, пароль з пробілом у кінці, ліміт спроб (429).
+Cover the login with browser tests: correct password, wrong password, unregistered email, empty email, email without @, empty password, password with a trailing space, attempt limit (429). Reply in English.

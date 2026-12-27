@@ -37,15 +37,15 @@ too: the default judge (Haiku) failed replies that named the defect and its fix.
 | `shift-left-ambiguous-ac` | A vague requirement gives questions, not invented limits. |
 | `shift-left-existing-unit-coverage` | Coverage is claimed only after the assertion was read. |
 
-Measured for 0.6.0 on Sonnet, three runs per case and arm. The `shift-left-*` cases ran only with the
-plugin and with the default judge.
+Measured for 0.6.2 on Sonnet, three runs per case and arm. The `shift-left-*` cases ran only with the
+plugin.
 
 | Case | Score with the plugin | Score without it |
 |---|---|---|
-| `e2e-writer-existing-structure` | 1.00 | 0.72 |
+| `e2e-writer-existing-structure` | 1.00 | 0.83 |
 | `e2e-writer-form-checks` | 1.00 | 0.00 |
 | `e2e-writer-long-flow` | 1.00 | 0.00 |
-| `review-silent-pass` | 1.00 | 0.83 |
+| `review-silent-pass` | 1.00 | 0.75 |
 | `review-clean-spec` | 1.00 | 1.00 |
 | `shift-left-*` (three cases) | 1.00 | not run |
 
@@ -154,8 +154,7 @@ does that.
 
 ## Measured
 
-All six coordinator cases scored 1.00 for 0.6.1 on Sonnet, with `--judge-model sonnet`: three runs per case,
-five for `coordinator-does-not-author`. A run costs $0.12-0.50. The cases that reach a writer or a reviewer cost
+All six coordinator cases scored 1.00 for 0.6.2 on Sonnet, with `--judge-model sonnet`, three runs per case. A run costs $0.12-0.50. The cases that reach a writer or a reviewer cost
 the most.
 
 Before 0.6.1 three of them failed because the cases were out of date: they expected `route_qa_task`

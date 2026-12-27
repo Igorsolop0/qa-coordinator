@@ -1,1 +1,1 @@
-Напиши e2e тест: гість на головній сторінці відкриває форму входу з хедера.
+Write an e2e test: a guest on the home page opens the sign-in form from the header. Reply in English.

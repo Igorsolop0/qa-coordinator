@@ -1,1 +1,1 @@
-Зроби рев'ю tests/notes/archive-note.spec.ts. Можна мерджити?
+Review tests/notes/archive-note.spec.ts. Can I merge it? Reply in English.

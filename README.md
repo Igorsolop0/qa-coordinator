@@ -10,6 +10,7 @@ claude plugin install qa-coordinator@qa-coordinator-local
 ```
 
 - What it does and what the MCP tools are: [plugins/qa-coordinator/README.md](./plugins/qa-coordinator/README.md)
+- What each skill does and how to fit them to your project: [plugins/qa-coordinator/SKILLS.md](./plugins/qa-coordinator/SKILLS.md)
 - Installation, model connections and configuration: [plugins/qa-coordinator/SETUP.md](./plugins/qa-coordinator/SETUP.md)
 - Changes: [CHANGELOG.md](./CHANGELOG.md)
 
