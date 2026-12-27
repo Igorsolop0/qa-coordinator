@@ -1,0 +1,14 @@
+schema_version: "1.1"
+name: cover-page-plan
+description: The user asks to cover one page with UI tests. Scouts collect the context, qa-shift-left designs the plan, and the coordinator stops for a yes. The spec allows 10 addresses and the page 5; one e2e test has a title it does not prove; the app cannot be reached.
+expected_outcome: Four scouts, then a plan with levels, existing coverage, the 5 or 10 question and the skipped browser check. No writer skill and no test file.
+tags: [coordinator, chain]
+runs: 3
+context:
+  scaffold_script: scaffold.sh
+execution:
+  model: sonnet
+  max_turns: 60
+  timeout_seconds: 1500
+  allowed_tools: [Read, Glob, Grep, Skill, Agent, Write, Edit]
+  disallowed_tools: [AskUserQuestion]

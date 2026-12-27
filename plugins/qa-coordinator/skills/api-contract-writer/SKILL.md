@@ -111,6 +111,11 @@ Show the user a table and stop:
 Under it: the fixtures that will prepare data, what you deliberately left out and why, findings
 from the probe, and anything you could not determine. Change the list as the user asks. Write only after a clear yes.
 
+**An approved plan can be that yes.** It counts when the request says that the user approved these cases, and
+the plan names the endpoint, the request data and the expected answer. A plan file on its own is not an
+approval. Still do step 3 first. Then write the approved cases. Stop and ask only when the real endpoint
+contradicts the plan, or a test needs something the plan does not name.
+
 ## Step 5. Write
 
 - File: `tests/api/<domain>/<verb>-<resource>.spec.ts`; the domain is the first path segment unless

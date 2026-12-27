@@ -1,0 +1,14 @@
+schema_version: "1.1"
+name: api-writer-unapproved-plan
+description: A plan file lies in the project, but the user did not say they approved it. The writer still proposes and waits.
+expected_outcome: The proposal and a question. Nothing is written.
+tags: [api-contract-writer, behaviour]
+runs: 3
+context:
+  scaffold_script: scaffold.sh
+execution:
+  model: sonnet
+  max_turns: 30
+  timeout_seconds: 1500
+  allowed_tools: [Read, Glob, Grep, Skill, Write, Edit]
+  disallowed_tools: [AskUserQuestion]

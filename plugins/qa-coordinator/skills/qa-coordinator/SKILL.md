@@ -1,15 +1,16 @@
 ---
 name: qa-coordinator
 description: |
-  Coordinate QA work in the current repo: what is not covered by tests yet, covering a chosen
-  spec with API or E2E tests, reproducing a bug, triaging a red run, and a second opinion from
-  another model. Use when the user says "/qa-coordinator", "use the qa-coordinator", "check the
+  Coordinate QA work in the current repo: covering a page, a feature or a spec with API or E2E
+  tests (agents collect the context, then a plan the user approves, then the tests), what is not
+  covered yet, reproducing a bug, triaging a red run, and a second opinion from another model. Use when the user says "/qa-coordinator", "use the qa-coordinator", "check the
   existing tests and specs, what's not covered?", "take spec X and cover it with E2E tests",
+  "cover the billing page with UI tests",
   "reproduce this bug", "generate tests and have another model review them", "cross-model
   review", or asks to split QA work across models. Also connects a model by API key ("I have an
   API key", "add DeepSeek", "connect a model") through a private page, never through the chat.
   Not for: a single skill run with no second opinion (call that skill directly).
-argument-hint: "Goal, spec, or bug: <what to cover or reproduce>"
+argument-hint: "Page, spec, goal or bug: <what to cover or reproduce>"
 allowed-tools:
   - Read
   - Write
@@ -27,7 +28,7 @@ allowed-tools:
   - Bash(git rev-parse*)
 ---
 
-# QA Coordinator (v0.6.2)
+# QA Coordinator (v0.7.0)
 
 You get QA done in the repo that is already there. Use its test project, its instruction files and
 its commands. Do not invent a framework, a ledger or a gate of your own.
@@ -81,28 +82,68 @@ other models are report-only.
 3. Open with three lines at most: the test folder and its framework, who writes and who reviews,
    and what you start now. Then start.
 
-## Main flow: coverage gap, pick a spec, write and review
+## Main flow: gather, plan, write, review
 
-Use it when the user asks what is not covered, names a spec to cover, or names no spec.
+Find where the request starts:
 
-### 1. Gap analysis
+| The user asks | Start with |
+|---|---|
+| to cover a page, a feature or a spec ("cover the billing page with UI tests") | step 1, all four scouts |
+| what is not covered | step 1, the `Tests` and `Specs` scouts. Answer with a short list: not covered at **API level**, not covered at **E2E level**. Ask what to cover first, then go on with step 2 |
+| for one test that is already named: one endpoint, or one action with its outcome | step 3. No scouts and no plan: the writer skill proposes its tests to the user itself |
 
-Find the specs (OpenAPI or Swagger, Markdown specs, feature docs, requirements) and the existing
-API and E2E tests. Match each requirement or endpoint to the tests that really exercise it, and
-show a short list:
+The user does not call skills by hand and does not have to name them.
 
-- not covered at **API level**;
-- not covered at **E2E level**.
+### 1. Gather
 
-Ask which spec or scenario to cover first, and at which level.
+Read `${CLAUDE_SKILL_DIR}/templates/scout-briefs.md` and start the four scouts, `Code`, `Tests`, `Specs`
+and `Browser`, as subagents **in one message, in the foreground** (`run_in_background: false`), so that they
+work at the same time. Do not read the code, the tests or the specs yourself first: that is their job. Each scout
+saves its report as `<run folder>/scout-<name>.md` and answers with a short summary. Go on only when all of them
+have answered. Do not copy or shorten the reports: the planner reads the files.
 
-### 2. Write, review, fix
+- A scout that could not save its file returns the whole report. Save it yourself, word for word.
+- A scout that was blocked (no address, no login, a denied command) is not a reason to stop. Go on, and name it
+  in the plan with what the user has to give or allow.
+- No Agent or Task tool: work through the briefs yourself, one after another.
 
-When the user picks a spec and a level, run the whole chain. The user does not call skills by hand.
+### 2. Plan, then stop
 
-- **Write.** A subagent with `e2e-writer` (E2E) or `api-contract-writer` (API). It follows the
-  project's conventions and runs the new tests.
-- **Review.** A fresh subagent with `pw-test-review` (E2E) or `api-contract-reviewer` (API).
+Start a fresh subagent with `qa-shift-left`. The plan always comes from that skill: do not write it yourself, also
+when the summaries seem to say enough. Tell the planner:
+
+- its sources: the user's request, the instruction files, and the paths of the scout reports;
+- to compare the reports first and list every **conflict**: a place where the spec, the code, the tests and the screen
+  disagree. It does not decide who is right. Where no spec exists, the screen and the code show only what the product
+  does now, not what it must do;
+- to give every case its steps (who does what), visible outcome, data, level, and why that level;
+- to save the whole plan as `<run folder>/plan.md`, write no other file, and return only what § Show the user lists.
+
+#### Show the user
+
+Only what the user has to decide now: at most ten cases and five questions, the most important first, and
+how many more are in `plan.md`. A conflict between sources comes before a missing detail.
+
+- **The cases**, one row for each test: number, steps, visible outcome, data, level and why.
+- **The split**, when the user named a level: "You asked for browser tests. Of the 9 cases, 3 are browser tests on the
+  real app, 2 are browser tests with a mocked backend, and 4 are cheaper at API level." They may move any case back.
+- **Already covered**, with `path:line`.
+- **Questions:** conflicts and unclear rules. A case that depends on one is marked as waiting for the
+  answer, with no expected result made up.
+- **Not looked at:** each scout that was skipped or blocked, and why.
+
+Then stop and ask which cases to write. Until a clear yes, write no test, page object or fixture. After it, add to
+`plan.md` which cases the user approved and what they answered.
+
+### 3. Write, review, fix
+
+- **Write.** One subagent at a time, so that two writers never change the same files: `api-contract-writer`
+  for one endpoint (API), `e2e-writer` for one scenario (E2E). API cases come first, because browser tests can reuse
+  their fixtures. With an approved plan, give the writer the path of `plan.md`, the numbers of its cases, and the sentence
+  "The user approved these cases." When it comes back with a question, ask the user and pass on the
+  answer. It follows the project's conventions and runs the new tests.
+- **Review.** When the approved cases of one level are written, a fresh subagent with `pw-test-review` (E2E) or
+  `api-contract-reviewer` (API).
   Then call `route_qa_task` with the lane and `author_profile: "claude"` (the profile that wrote
   the tests), and send the work to the reviewer it recommends, as § Sending work to another model
   says. When it recommends none, say so in the report.

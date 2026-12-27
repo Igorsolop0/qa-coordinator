@@ -216,6 +216,11 @@ assert, and the data the fixtures create, not just the title. Until that yes, wr
 scenario: no page object, fixture, builder or spec. Only the files listed in step 2, the
 `AGENTS.md` Browser line and the throwaway look spec may exist before it.
 
+**An approved plan can be that yes.** It counts when the request says that the user approved this case, and
+the plan names its steps, its visible outcome and its data. A plan file on its own is not an approval. Still do
+step 4 first. Then say in one line which case you write, and write it. Stop and ask only when the real page
+contradicts the plan, or the test needs something the plan does not name.
+
 ## Step 6. Write
 
 Read [references/playwright-rules.md](references/playwright-rules.md) first.
