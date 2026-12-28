@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- The coordinator covers a whole page or feature from one request, for example "cover the billing page with UI tests". Four agents work at the same time: one reads the product code, one the existing tests, one the specs, and one explores the page in a browser. `qa-shift-left` then turns their reports into a test plan.
+- The coordinator stops after the plan and shows at most ten cases and five questions. It writes tests only for the cases you approve.
+- Every place where the spec, the code, the tests and the screen disagree becomes a question for you.
+- `templates/scout-briefs.md`: what each of the four agents looks for. The browser agent never uses production unless the project allows it, and stops before a step that changes data.
+- Evals: `cover-page-plan`, `cover-page-approved-plan`, `e2e-writer-unapproved-plan`, `api-writer-unapproved-plan`.
+
+### Changed
+
+- `e2e-writer` and `api-contract-writer` do not ask for a second approval when you already approved the case in a plan that names its steps, outcome and data. A plan file on its own is not an approval.
+- A request for one endpoint or one scenario still goes straight to the writer skill.
+
+### Known limits
+
+- The four agents are Claude subagents. Models of other vendors still only review files that are sent to them.
+
 ## 0.6.2
 
 ### Changed

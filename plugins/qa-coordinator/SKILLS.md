@@ -1,6 +1,6 @@
 # The seven QA skills
 
-The plugin installs them as `qa-coordinator:<name>`. Call one directly, or let the coordinator pick it.
+The plugin installs them as `qa-coordinator:<name>`. Call one directly, or let the coordinator pick it. To cover a whole page, ask the coordinator: it collects the context, has `qa-shift-left` plan the cases, and calls the writers after you approve the plan.
 
 | Skill | What it does |
 |-------|--------------|

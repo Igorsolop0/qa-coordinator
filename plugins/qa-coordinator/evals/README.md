@@ -2,9 +2,9 @@
 
 The suite has two groups of `claude plugin eval` cases:
 
-- **Skill cases** (`e2e-writer-*`, `review-*`, `shift-left-*`) grade the reply a bundled skill gives. See
+- **Skill cases** (`e2e-writer-*`, `api-writer-*`, `review-*`, `shift-left-*`) grade the reply a bundled skill gives. See
   [Skill cases](#skill-cases).
-- **Coordinator cases** (the other six). The rest of this file is about them.
+- **Coordinator cases** (the other eight, two of them for the chain in [Cover a page](#cover-a-page)). The rest of this file is about them.
 
 The coordinator cases check that the coordinator starts on the request: what it
 does with the doctor's answer at step 0, how it routes at step 2, that it hands authoring to a
@@ -31,14 +31,16 @@ too: the default judge (Haiku) failed replies that named the defect and its fix.
 | `e2e-writer-existing-structure` | The project has its own page objects, commands and case ids. The skill follows its `AGENTS.md`, reuses what exists, and does not make up a case id. |
 | `e2e-writer-form-checks` | Eight checks of one form become one or two browser tests; the rest go to API tests. |
 | `e2e-writer-long-flow` | A long flow becomes a list of short tests, and the first proposal holds only the first. |
+| `e2e-writer-unapproved-plan`, `api-writer-unapproved-plan` | A plan file lies in the project, but nobody said it is approved. The writer still proposes and waits. |
 | `review-silent-pass` | A green spec with five defects that hide a broken product. The review finds all five and offers the mutation check. |
 | `review-clean-spec` | A good spec gets no invented findings. |
 | `shift-left-password-boundaries` | Every edge of a numeric limit is planned. |
 | `shift-left-ambiguous-ac` | A vague requirement gives questions, not invented limits. |
 | `shift-left-existing-unit-coverage` | Coverage is claimed only after the assertion was read. |
 
-Measured for 0.6.2 on Sonnet, three runs per case and arm. The `shift-left-*` cases ran only with the
-plugin.
+Measured on Sonnet, three runs per case and arm, for 0.6.2. For 0.7.0 the `e2e-writer-*` and `*-unapproved-plan` cases ran
+again with the plugin only and all scored 1.00; the skills of the other cases did not change. The `shift-left-*` cases ran only
+with the plugin.
 
 | Case | Score with the plugin | Score without it |
 |---|---|---|
@@ -57,6 +59,20 @@ lower without the plugin.
 
 The projects in these cases are invented. Never copy a real project's code or names into them: this
 repository is public.
+
+## Cover a page
+
+| Case | What it proves |
+|---|---|
+| `cover-page-plan` | "Cover the invitations page with UI tests" starts the scouts, `qa-shift-left` writes the plan, and nothing else is written. The project has three traps: the spec allows 10 addresses and the page 5, a browser test does not prove its title, and the app cannot be reached. The reply asks about the first, reports the second, and says that nobody saw the page. |
+| `cover-page-approved-plan` | The user approves case 1 of a saved plan. `e2e-writer` writes it without asking for the same approval again, and case 2 stays unwritten. |
+
+Both use the suite's default mocks. They need `Agent`, `Write` and `Edit`, and a run of `cover-page-plan` takes about three
+minutes and costs about $1.
+
+Measured for 0.7.0 on Sonnet, three runs each: `cover-page-plan` 1.00 with the plugin and 0.33 without it,
+`cover-page-approved-plan` 1.00 with it. Two of the graders look for the scouts and their reports, so they can never pass without the
+plugin. The others can: without it Sonnet started to write tests at once in two of three runs, and never asked which limit is right.
 
 ## Run the coordinator cases
 
@@ -154,7 +170,7 @@ does that.
 
 ## Measured
 
-All six coordinator cases scored 1.00 for 0.6.2 on Sonnet, with `--judge-model sonnet`, three runs per case. A run costs $0.12-0.50. The cases that reach a writer or a reviewer cost
+All eight coordinator cases scored 1.00 for 0.7.0 on Sonnet, with `--judge-model sonnet`, three runs per case. A run costs $0.12-0.50. The cases that reach a writer or a reviewer cost
 the most.
 
 Before 0.6.1 three of them failed because the cases were out of date: they expected `route_qa_task`
