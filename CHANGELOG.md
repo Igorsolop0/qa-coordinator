@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1
+
+### Changed
+
+- `qa-shift-left` no longer uses the Burger method. In a comparison with and without it, the plans kept the same quality: boundaries, reuse of existing unit tests, open questions and the limit on live tests. The skill is shorter, and its plans no longer have a "Techniques / Testing types" block.
+
+### Fixed
+
+- Evals: the `at-min` and `at-max` graders of the `qa-shift-left` cases accept "OK" as the result of a valid boundary value.
+
 ## 0.7.0
 
 ### Added
