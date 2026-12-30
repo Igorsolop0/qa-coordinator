@@ -18,7 +18,7 @@ Bundles seven Playwright API and E2E skills ([what each one does](./SKILLS.md), 
 
 The browser step needs an address that is not production, a way to sign in, and a browser tool, all named in the project's `AGENTS.md`. Without them the coordinator goes on and says that nobody looked at the page.
 
-## Features (v0.7.0)
+## Features (v0.7.1)
 
 - **Starts on the request:** `project_doctor` finds the test folder, the gate commands (a `Gate commands` or `Checks` section, or the lint, typecheck and test scripts of `package.json`) and who can review. Only a configuration that cannot be read stops a run.
 - **Connect a model by pasting a key:** say "I have an API key" and `connect_model` opens a page on your computer. The key goes to a file only you can read, never through the chat, the provider is asked whether it accepts it, and the profile works at once with no restart. Any OpenAI-compatible provider can be added the same way.
